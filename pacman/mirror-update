@@ -12,6 +12,9 @@
 #   system mirrorlist is replaced only once a usable result exists, so a failure
 #   or Ctrl+C leaves it untouched. The previous list is kept in
 #   ~/.cache/mirror-update/mirrorlist.bak.
+#   In mainland China it first offers MirrorZ (教育网联合镜像,
+#   mirrors.cernet.edu.cn): a redirector that sends every request to a suitable
+#   mirror, so that mirrorlist never needs updating and is left alone later.
 #   There is no fallback: a missing reflector, an unknown location, a network
 #   error, an unknown country or an empty result ends the script with exit 1.
 #
@@ -20,6 +23,8 @@
 #   镜像测速，把最快的若干个写入 /etc/pacman.d/mirrorlist。
 #   reflector 以当前用户身份运行并写入临时文件，拿到可用结果后才替换系统镜像源，
 #   失败或 Ctrl+C 时镜像源保持原样。原镜像源备份在 ~/.cache/mirror-update/mirrorlist.bak。
+#   在中国大陆会先询问是否使用教育网联合镜像 (mirrors.cernet.edu.cn)：它把每个请求
+#   转到合适的镜像，镜像源写一次即可，以后运行本脚本会直接跳过。
 #   没有回退：缺少 reflector、无法定位、网络错误、国家无效或结果为空时直接以 1 退出。
 # ==============================================================================
 
@@ -40,6 +45,10 @@ export LC_ALL=C
 readonly MIRRORLIST="/etc/pacman.d/mirrorlist"
 readonly BACKUP_DIR="$HOME/.cache/mirror-update"
 readonly BACKUP_PATH="$BACKUP_DIR/mirrorlist.bak"
+
+# MirrorZ (教育网联合镜像): redirects each request to a suitable mirror
+readonly CERNET_HOST="mirrors.cernet.edu.cn"
+readonly CERNET_SERVER='Server = https://mirrors.cernet.edu.cn/archlinux/$repo/os/$arch'
 
 # HTTPS only, synced within the last 12 hours, the 10 fastest, sorted by speed
 readonly REFLECTOR_ARGS=(--protocol https --age 12 --fastest 10 --sort rate --verbose)
@@ -63,6 +72,13 @@ MSG_USAGE_C       | Country name or code, comma-separated for several (skips det
 MSG_EX_AUTO       | # Auto detect                                         | # 自动检测
 MSG_EX_FORCE      | # Force Japan                                         | # 强制指定日本
 MSG_EX_MULTI      | # China and Japan                                     | # 中国和日本
+MSG_USAGE_E       | Use MirrorZ, mirrors.cernet.edu.cn (skips detection)  | 使用教育网联合镜像 (跳过检测)
+MSG_CERNET_IN_USE | Already using MirrorZ, which picks a mirror automatically. Nothing to update. | 当前使用教育网联合镜像，它会自动选择镜像，无需更新。
+MSG_CERNET_SWITCH | To switch to ranked mirrors, specify a country with -c. | 如需改用测速选出的镜像，请用 -c 指定国家。
+MSG_CERNET_CHECK  | Checking MirrorZ (mirrors.cernet.edu.cn)...           | 正在检查教育网联合镜像...
+MSG_CERNET_ASK    | Mainland China detected. Use MirrorZ (mirrors.cernet.edu.cn)? It picks a suitable mirror automatically and never needs updating. [Y/n]: | 检测到中国大陆。使用教育网联合镜像吗？它会自动选择合适的镜像，以后无需再更新。[Y/n]:
+MSG_CERNET_DOWN   | Could not reach MirrorZ.                              | 无法连接教育网联合镜像。
+MSG_CERNET_NAME   | MirrorZ                                               | 教育网联合镜像
 MSG_NO_REFLECTOR  | reflector is not installed. Install it first: sudo pacman -S reflector | 未安装 reflector，请先安装: sudo pacman -S reflector
 MSG_DETECTING     | Detecting location via timezone...                    | 正在通过时区检测所在地区...
 MSG_TRY_API       | Timezone not recognised. Trying IP geolocation...     | 时区无法识别，尝试通过 IP 定位...
@@ -87,6 +103,7 @@ MSG_BACKUP_FAIL   | Could not back up the current mirrorlist. The mirrorlist was
 MSG_BACKUP_DONE   | Previous mirrorlist backed up to:                     | 原镜像源已备份至:
 MSG_WRITE_FAIL    | Could not write the new mirrorlist. The mirrorlist was not changed. | 无法写入新的镜像源，镜像源未改动。
 MSG_DONE          | Mirrorlist updated:                                   | 镜像源已更新:
+MSG_HINT_SYNC     | Resync the databases from the new mirrors: sudo pacman -Syyu | 请从新镜像重新同步数据库: sudo pacman -Syyu
 MSG_CANCEL        | Cancelled. The mirrorlist was not changed.            | 已取消，镜像源未改动。
 '
 
@@ -124,6 +141,7 @@ $MSG_DESC
 
 $MSG_OPT_TITLE
   -c, --country <name>   $MSG_USAGE_C
+  -e, --cernet           $MSG_USAGE_E
   -h, --help             $MSG_USAGE_H
 
 $MSG_EX_TITLE
@@ -131,6 +149,7 @@ $MSG_EX_TITLE
   $self -c Japan                 $MSG_EX_FORCE
   $self -c "United States"
   $self -c China,Japan           $MSG_EX_MULTI
+  $self --cernet                 # $MSG_CERNET_NAME
 EOF
 }
 
@@ -208,27 +227,83 @@ resolve_country() {
     ' "$TMP_DIR/countries"
 }
 
+# True when every active Server line points at MirrorZ.
+uses_cernet() {
+    local servers
+    servers=$(grep -E '^[[:space:]]*Server[[:space:]]*=' "$MIRRORLIST" 2>/dev/null) || return 1
+    ! grep -qvF "$CERNET_HOST" <<<"$servers"
+}
+
+cernet_reachable() {
+    local ts
+    ts=$(curl -fsSL --max-time 8 "https://$CERNET_HOST/archlinux/lastsync" 2>/dev/null) || return 1
+    [[ "$ts" =~ ^[0-9]+$ ]]
+}
+
+# Backs up the current mirrorlist, installs $1 in its place with one rename,
+# prints the result and exits.
+install_mirrorlist() {
+    local new="$1"
+    log "$MSG_REQ_SUDO"
+    sudo -v || error "$MSG_NEED_ROOT"
+    if [[ -f "$MIRRORLIST" ]]; then
+        mkdir -p "$BACKUP_DIR" && cp -f "$MIRRORLIST" "$BACKUP_PATH" || error "$MSG_BACKUP_FAIL"
+    fi
+    sudo install -m 644 -o root -g root "$new" "$MIRRORLIST.new" \
+        && sudo mv -f "$MIRRORLIST.new" "$MIRRORLIST" \
+        || { sudo rm -f "$MIRRORLIST.new"; error "$MSG_WRITE_FAIL"; }
+
+    printf "\n"
+    success "$MSG_DONE $MIRRORLIST"
+    grep '^Server' "$MIRRORLIST" | sed 's/^/    /'
+    [[ -f "$BACKUP_PATH" ]] && log "$MSG_BACKUP_DONE $BACKUP_PATH"
+    # sysup resyncs the databases itself right after calling this script
+    [[ -z "${MIRROR_UPDATE_FROM_SYSUP:-}" ]] && log "$MSG_HINT_SYNC"
+    exit 0
+}
+
+use_cernet() {
+    local new="$TMP_DIR/mirrorlist"
+    printf '# %s (%s)\n%s\n' "$MSG_CERNET_NAME" "$CERNET_HOST" "$CERNET_SERVER" >"$new"
+    install_mirrorlist "$new"
+}
+
 # --- Main Execution ---
 
 MANUAL_COUNTRY=""
+FORCE_CERNET=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         -c|--country)
             if [[ -n "${2:-}" ]]; then MANUAL_COUNTRY="$2"; shift 2
             else error "Missing argument for --country"; fi ;;
+        -e|--cernet) FORCE_CERNET=true; shift ;;
         *) printf "Unknown option: %s\n" "$1" >&2; usage; exit 1 ;;
     esac
 done
 
 printf "\n%s=== Arch Linux Mirror Updater ===%s\n" "$H_CYAN" "$NC"
 
-# 1. reflector is required for everything below
-command -v reflector >/dev/null 2>&1 || error "$MSG_NO_REFLECTOR"
-
 TMP_DIR=$(mktemp -d) || exit 1
 
-# 2. Determine target
+# 1. MirrorZ never needs refreshing; leave it alone unless asked
+if [[ -z "$MANUAL_COUNTRY" && "$FORCE_CERNET" == false ]] && uses_cernet; then
+    success "$MSG_CERNET_IN_USE"
+    log "$MSG_CERNET_SWITCH"
+    exit 0
+fi
+
+if [[ "$FORCE_CERNET" == true ]]; then
+    log "$MSG_CERNET_CHECK"
+    cernet_reachable || error "$MSG_CERNET_DOWN"
+    use_cernet
+fi
+
+# 2. reflector is required for everything below
+command -v reflector >/dev/null 2>&1 || error "$MSG_NO_REFLECTOR"
+
+# 3. Determine target
 if [[ -n "$MANUAL_COUNTRY" ]]; then
     TARGET="$MANUAL_COUNTRY"
 else
@@ -239,6 +314,18 @@ else
         DETECTED=$(detect_country_by_api)
     fi
     [[ -n "$DETECTED" ]] || error "$MSG_NO_LOCATION"
+
+    # Mainland China: offer MirrorZ first
+    if [[ "$DETECTED" == "China" ]]; then
+        log "$MSG_CERNET_CHECK"
+        if cernet_reachable; then
+            printf "%s%s%s " "$H_YELLOW" "$MSG_CERNET_ASK" "$NC"
+            read -r CONFIRM || CONFIRM=""
+            [[ -z "$CONFIRM" || "$CONFIRM" =~ ^[yY] ]] && use_cernet
+        else
+            warn "$MSG_CERNET_DOWN"
+        fi
+    fi
 
     printf "%s%s %s%s%s. %s " "$H_YELLOW" "$MSG_DETECTED" "$H_CYAN" "$DETECTED" "$NC" "$MSG_CONFIRM"
     read -r CONFIRM || CONFIRM=""
@@ -252,7 +339,7 @@ fi
 TARGET=$(trim "$TARGET")
 [[ -n "$TARGET" ]] || error "$MSG_ERR_EMPTY"
 
-# 3. Validate every country against the live mirror status
+# 4. Validate every country against the live mirror status
 fetch_country_table
 
 COUNTRIES=()
@@ -271,11 +358,11 @@ done
 COUNTRY_ARG=$(IFS=','; printf '%s' "${COUNTRIES[*]}")
 log "$MSG_MANUAL_SET ${COUNTRY_ARG//,/, }"
 
-# 4. Ask for sudo before the long ranking run, not after it
+# 5. Ask for sudo before the long ranking run, not after it
 log "$MSG_REQ_SUDO"
 sudo -v || error "$MSG_NEED_ROOT"
 
-# 5. Rank mirrors into a temporary file
+# 6. Rank mirrors into a temporary file
 NEW_LIST="$TMP_DIR/mirrorlist"
 log "$MSG_RANKING ${COUNTRY_ARG//,/, }"
 printf "%s%s%s reflector %s --country '%s'\n" "$H_BLUE" "$MSG_CMD_PREVIEW" "$NC" "${REFLECTOR_ARGS[*]}" "$COUNTRY_ARG"
@@ -283,16 +370,5 @@ reflector "${REFLECTOR_ARGS[@]}" --country "$COUNTRY_ARG" --save "$NEW_LIST" \
     || error "$MSG_REFLECTOR_FAIL"
 grep -q '^Server[[:space:]]*=' "$NEW_LIST" 2>/dev/null || error "$MSG_NO_SERVERS"
 
-# 6. Back up, then replace the system mirrorlist in one rename
-if [[ -f "$MIRRORLIST" ]]; then
-    mkdir -p "$BACKUP_DIR" && cp -f "$MIRRORLIST" "$BACKUP_PATH" || error "$MSG_BACKUP_FAIL"
-fi
-sudo install -m 644 -o root -g root "$NEW_LIST" "$MIRRORLIST.new" \
-    && sudo mv -f "$MIRRORLIST.new" "$MIRRORLIST" \
-    || { sudo rm -f "$MIRRORLIST.new"; error "$MSG_WRITE_FAIL"; }
-
-printf "\n"
-success "$MSG_DONE $MIRRORLIST"
-grep '^Server' "$MIRRORLIST" | sed 's/^/    /'
-[[ -f "$BACKUP_PATH" ]] && log "$MSG_BACKUP_DONE $BACKUP_PATH"
-exit 0
+# 7. Back up, then replace the system mirrorlist
+install_mirrorlist "$NEW_LIST"
