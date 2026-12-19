@@ -1,25 +1,31 @@
 #!/bin/bash
 # 描述： 更新镜像源
-# Description: Update mirrorlist 
+# Description: Update mirrorlist
 # ==============================================================================
-# Arch Linux Mirror Updater (Optimized & Standardized)
+# Arch Linux Mirror Updater
 #
 # Description:
-#   Automates the Arch Linux mirrorlist update process with input validation,
-#   smart regional fallback, and a global safety net.
-#   Backups are stored in ~/.cache/mirror-update/.
+#   Ranks the up-to-date HTTPS mirrors of your country (or of a comma-separated
+#   list of countries) with reflector and installs the fastest ones as
+#   /etc/pacman.d/mirrorlist.
+#   reflector runs as the invoking user and writes to a temporary file. The
+#   system mirrorlist is replaced only once a usable result exists, so a failure
+#   or Ctrl+C leaves it untouched. The previous list is kept in
+#   ~/.cache/mirror-update/mirrorlist.bak.
+#   There is no fallback: a missing reflector, an unknown location, a network
+#   error, an unknown country or an empty result ends the script with exit 1.
 #
 # 功能说明:
-#   自动化更新 Arch Linux 镜像源。具备输入有效性校验、智能区域扩展重试、
-#   以及全球极速兜底机制。备份文件保存在 ~/.cache/mirror-update/。
-#   新增：Trap 安全机制，意外中断或失败会自动恢复原配置。
+#   用 reflector 为所在国家/地区 (或逗号分隔的多个国家) 中同步及时的 HTTPS
+#   镜像测速，把最快的若干个写入 /etc/pacman.d/mirrorlist。
+#   reflector 以当前用户身份运行并写入临时文件，拿到可用结果后才替换系统镜像源，
+#   失败或 Ctrl+C 时镜像源保持原样。原镜像源备份在 ~/.cache/mirror-update/mirrorlist.bak。
+#   没有回退：缺少 reflector、无法定位、网络错误、国家无效或结果为空时直接以 1 退出。
 # ==============================================================================
 
-# Bash Best Practices:
 set -uo pipefail
 
-# --- Pre-Configuration ---
-# Detect language safely
+# --- Language ---
 ORIGINAL_LANG="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
 if [[ "$ORIGINAL_LANG" == *"zh_CN"* ]]; then
     readonly UI_LANG="zh"
@@ -35,59 +41,53 @@ readonly MIRRORLIST="/etc/pacman.d/mirrorlist"
 readonly BACKUP_DIR="$HOME/.cache/mirror-update"
 readonly BACKUP_PATH="$BACKUP_DIR/mirrorlist.bak"
 
-# 全局状态变量，用于 trap 判断脚本是否完整且成功地执行完毕
-SCRIPT_SUCCESS=false
-
-# Base Args: Protocol https, sort by score, verbose output
-readonly BASE_ARGS=("--protocol" "https" "--sort" "rate" "--verbose")
+# HTTPS only, synced within the last 12 hours, the 10 fastest, sorted by speed
+readonly REFLECTOR_ARGS=(--protocol https --age 12 --fastest 10 --sort rate --verbose)
 
 # --- Styles ---
-readonly H_RED='\033[1;31m'
-readonly H_GREEN='\033[1;32m'
-readonly H_YELLOW='\033[1;33m'
-readonly H_BLUE='\033[1;34m'
-readonly H_CYAN='\033[1;36m'
-readonly NC='\033[0m'
+readonly H_RED=$'\033[1;31m'
+readonly H_GREEN=$'\033[1;32m'
+readonly H_YELLOW=$'\033[1;33m'
+readonly H_BLUE=$'\033[1;34m'
+readonly H_CYAN=$'\033[1;36m'
+readonly NC=$'\033[0m'
 
 # --- Localization ---
 LANG_TABLE='
-MSG_DESC          | Smart mirror updater with validation & fallback.                | 具备校验与回退功能的智能镜像更新器。
-MSG_USAGE_TITLE   | Usage:                                          | 用法:
-MSG_OPT_TITLE     | Options:                                        | 选项:
-MSG_EX_TITLE      | Examples:                                       | 示例:
-MSG_USAGE_H       | Show this help message                          | 显示帮助信息
-MSG_USAGE_C       | Manually specify country (skips detection)      | 手动指定国家/地区代码 (跳过检测)
-MSG_EX_AUTO       | # Auto detect                                   | # 自动检测
-MSG_EX_FORCE      | # Force Japan                                   | # 强制指定日本
-MSG_REQ_SUDO      | Requesting sudo privileges...                   | 请求管理员权限...
-MSG_DETECTING     | Detecting location via timezone...              | 正在通过时区检测所在地区...
-MSG_TRY_API       | Timezone unknown. Attempting IP geolocation...  | 时区无法确认，尝试通过 IP 定位...
-MSG_DETECTED      | Detected Region:                                | 检测到地区:
-MSG_CONFIRM       | Use this region? [Y/n]:                         | 确认使用该地区吗? [Y/n]:
-MSG_MANUAL_SET    | Manual Mode selected. Region:                   | 已选择手动模式。目标地区:
-MSG_BACKUP_DONE   | Backup saved to:                                | 备份已保存至:
-MSG_TOP_MIRRORS   | Top 3 Mirrors:                                  | 评分最高的前 3 个镜像:
-MSG_INPUT_CODE    | Please enter country code (e.g. cn, jp, us):    | 请输入国家代码 (例如 cn, jp, us):
-MSG_INPUT_MANUAL  | Enter country manually:                         | 请手动输入国家名称或代码:
-MSG_ERR_EMPTY     | No country specified.                           | 未指定国家。
-MSG_CANCEL        | Cancelled.                                      | 操作已取消。
-MSG_RESTORED      | Restored original mirrorlist from backup.       | 已从备份恢复原始镜像源。
-MSG_FAIL_RETRY    | Update failed. Retrying with broader region...  | 更新失败。正在扩展到周边区域重试...
-MSG_FAIL_GLOBAL   | Region failed. Switching to Global Mode...      | 区域更新失败。切换到“全球极速”模式...
-MSG_FAIL_FINAL    | All attempts failed.                            | 所有尝试均失败。
-MSG_ATTEMPT_1     | [Attempt 1/3] Target:                           | [尝试 1/3] 目标:
-MSG_ATTEMPT_2     | [Attempt 2/3] Region:                           | [尝试 2/3] 区域:
-MSG_ATTEMPT_3     | [Attempt 3/3] Global Mode                       | [尝试 3/3] 全球模式
-MSG_VALIDATING    | Validating country:                             | 正在校验国家有效性:
-MSG_INVALID_CTRY  | Invalid country name/code:                      | 无效的国家名称/代码:
-MSG_VALID_LIST    | Hint: Use reflector --list-countries to see list. | 提示: 使用 reflector --list-countries 查看有效列表。
-MSG_SWITCH_GLOBAL | Invalid country. Switch to Global Mode? [Y/n]   | 无效的国家。切换到“全球极速”模式吗？[Y/n]
-MSG_WARN_GLOBAL   | Could not detect loc. Defaulting to Global Mode.| 无法检测位置。默认为“全球极速”模式。
-MSG_WARN_NO_SET   | No country set. Starting with Global Mode...    | 未设置国家。正在启动“全球极速”模式...
-MSG_FINAL_BACKUP  | Backup file location:                           | 备份文件位置:
-MSG_ERR_FILE_EMPTY| Error: Resulting mirrorlist is empty!           | 错误: 生成的镜像列表为空！
-MSG_CMD_PREVIEW   | Running:                                        | 正在执行:
-MSG_TRAP_WARN     | Script interrupted or failed. Restoring...      | 脚本被中断或运行失败，正在安全恢复...
+MSG_DESC          | Update the mirrorlist with the fastest up-to-date mirrors of your country. | 用所在国家/地区最快且同步及时的镜像更新镜像源。
+MSG_USAGE_TITLE   | Usage:                                                | 用法:
+MSG_OPT_TITLE     | Options:                                              | 选项:
+MSG_EX_TITLE      | Examples:                                             | 示例:
+MSG_USAGE_H       | Show this help message                                | 显示帮助信息
+MSG_USAGE_C       | Country name or code, comma-separated for several (skips detection) | 国家名称或代码，多个用逗号分隔 (跳过检测)
+MSG_EX_AUTO       | # Auto detect                                         | # 自动检测
+MSG_EX_FORCE      | # Force Japan                                         | # 强制指定日本
+MSG_EX_MULTI      | # China and Japan                                     | # 中国和日本
+MSG_NO_REFLECTOR  | reflector is not installed. Install it first: sudo pacman -S reflector | 未安装 reflector，请先安装: sudo pacman -S reflector
+MSG_DETECTING     | Detecting location via timezone...                    | 正在通过时区检测所在地区...
+MSG_TRY_API       | Timezone not recognised. Trying IP geolocation...     | 时区无法识别，尝试通过 IP 定位...
+MSG_NO_LOCATION   | Could not determine your location. Specify it with -c, e.g. mirror-update -c China | 无法确定所在地区，请用 -c 指定，例如 mirror-update -c China
+MSG_DETECTED      | Detected region:                                      | 检测到地区:
+MSG_CONFIRM       | Use this region? [Y/n]:                               | 确认使用该地区吗? [Y/n]:
+MSG_INPUT_MANUAL  | Enter country name or code:                           | 请输入国家名称或代码:
+MSG_MANUAL_SET    | Region:                                               | 目标地区:
+MSG_ERR_EMPTY     | No country specified.                                 | 未指定国家。
+MSG_FETCHING      | Fetching mirror status from archlinux.org...          | 正在从 archlinux.org 获取镜像状态...
+MSG_FETCH_FAIL    | Could not fetch mirror status. Check your network and try again. | 无法获取镜像状态，请检查网络后重试。
+MSG_REASON        | Reason:                                               | 原因:
+MSG_INVALID_CTRY  | Unknown country name or code:                         | 无效的国家名称或代码:
+MSG_VALID_LIST    | List valid names and codes with: reflector --list-countries | 有效的名称和代码可用 reflector --list-countries 查看
+MSG_REQ_SUDO      | Requesting sudo privileges...                         | 请求管理员权限...
+MSG_NEED_ROOT     | Root privileges are required.                         | 需要管理员权限。
+MSG_RANKING       | Ranking mirrors in:                                   | 正在为以下地区的镜像测速:
+MSG_CMD_PREVIEW   | Running:                                              | 正在执行:
+MSG_REFLECTOR_FAIL| reflector failed. The mirrorlist was not changed.     | reflector 运行失败，镜像源未改动。
+MSG_NO_SERVERS    | No usable mirror found. The mirrorlist was not changed. | 没有找到可用的镜像，镜像源未改动。
+MSG_BACKUP_FAIL   | Could not back up the current mirrorlist. The mirrorlist was not changed. | 无法备份当前镜像源，镜像源未改动。
+MSG_BACKUP_DONE   | Previous mirrorlist backed up to:                     | 原镜像源已备份至:
+MSG_WRITE_FAIL    | Could not write the new mirrorlist. The mirrorlist was not changed. | 无法写入新的镜像源，镜像源未改动。
+MSG_DONE          | Mirrorlist updated:                                   | 镜像源已更新:
+MSG_CANCEL        | Cancelled. The mirrorlist was not changed.            | 已取消，镜像源未改动。
 '
 
 # Localization Parser
@@ -103,35 +103,22 @@ $LANG_TABLE
 EOF
 
 # --- Helper Functions ---
-log()     { printf "${H_BLUE}[INFO]${NC} %s\n" "$1"; }
-success() { printf "${H_GREEN}[OK]${NC} %s\n" "$1"; }
-warn()    { printf "${H_YELLOW}[WARN]${NC} %s\n" "$1"; }
-error()   { printf "${H_RED}[ERROR]${NC} %s\n" "$1"; exit 1; }
+log()     { printf "%s[INFO]%s %s\n" "$H_BLUE" "$NC" "$1"; }
+success() { printf "%s[OK]%s %s\n" "$H_GREEN" "$NC" "$1"; }
+warn()    { printf "%s[WARN]%s %s\n" "$H_YELLOW" "$NC" "$1"; }
+error()   { printf "%s[ERROR]%s %s\n" "$H_RED" "$NC" "$1" >&2; exit 1; }
 
-# === TRAP 恢复函数 ===
-cleanup() {
-    local exit_code=$?
-    # 注销 trap 防止循环调用
-    trap - EXIT INT TERM HUP QUIT
-    
-    # 如果脚本未被标记为成功，或者镜像源文件为空（被中断），则触发恢复逻辑
-    if [[ "$SCRIPT_SUCCESS" != "true" ]] || [[ ! -s "$MIRRORLIST" ]]; then
-        if [[ -f "$BACKUP_PATH" ]]; then
-            printf "\n"
-            warn "$MSG_TRAP_WARN"
-            if sudo cp "$BACKUP_PATH" "$MIRRORLIST" 2>/dev/null; then
-                success "$MSG_RESTORED"
-            else
-                error "Failed to restore backup!"
-            fi
-        fi
-    fi
-    exit "$exit_code"
-}
+TMP_DIR=""
+on_exit()      { [[ -n "$TMP_DIR" ]] && rm -rf "$TMP_DIR"; }
+on_interrupt() { printf "\n"; warn "$MSG_CANCEL"; exit 130; }
+trap on_exit EXIT
+trap on_interrupt INT TERM HUP
 
 usage() {
+    local self
+    self=$(basename "$0")
     cat <<EOF
-$MSG_USAGE_TITLE $(basename "$0") [options]
+$MSG_USAGE_TITLE $self [options]
 
 $MSG_DESC
 
@@ -140,20 +127,27 @@ $MSG_OPT_TITLE
   -h, --help             $MSG_USAGE_H
 
 $MSG_EX_TITLE
-  $(basename "$0")                  $MSG_EX_AUTO
-  $(basename "$0") -c Japan         $MSG_EX_FORCE
-  $(basename "$0") -c "United States"
+  $self                          $MSG_EX_AUTO
+  $self -c Japan                 $MSG_EX_FORCE
+  $self -c "United States"
+  $self -c China,Japan           $MSG_EX_MULTI
 EOF
 }
 
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
 detect_country_by_timezone() {
-    local TZ
+    local tz=""
     if command -v timedatectl >/dev/null 2>&1; then
-        TZ=$(timedatectl show -p Timezone --value)
-    else
-        TZ=$(cat /etc/timezone 2>/dev/null || echo "")
+        tz=$(timedatectl show -p Timezone --value 2>/dev/null)
     fi
-    case "$TZ" in
+    [[ -z "$tz" ]] && tz=$(readlink /etc/localtime 2>/dev/null)
+    case "$tz" in
         *"Shanghai"*|*"Chongqing"*|*"Urumqi"*|*"Harbin"*) echo "China" ;;
         *"Hong_Kong"*) echo "Hong Kong" ;;
         *"Taipei"*)    echo "Taiwan" ;;
@@ -165,185 +159,140 @@ detect_country_by_timezone() {
         *"Berlin"*)    echo "Germany" ;;
         *"Paris"*)     echo "France" ;;
         *"Toronto"*|*"Vancouver"*) echo "Canada" ;;
-        *) echo "Unknown" ;;
+        *) echo "" ;;
     esac
 }
 
-detect_country_by_api() { curl -s --max-time 3 https://ipapi.co/country_name; }
-
-get_fallback_region() {
-    local c="$1"
-    case "$c" in
-        *"China"*|*"Hong Kong"*|*"Taiwan"*) echo "China,Hong Kong,Taiwan,Japan,Singapore" ;;
-        *"Japan"*|*"Korea"*)               echo "Japan,South Korea,Taiwan,Hong Kong" ;;
-        *"Singapore"*|*"Malaysia"*)        echo "Singapore,Malaysia,Thailand,Indonesia,China" ;;
-        *"United States"*|*"Canada"*)      echo "United States,Canada" ;;
-        *"Germany"*|*"France"*|*"United Kingdom"*) echo "Germany,France,United Kingdom,Netherlands" ;;
-        *) echo "" ;; 
-    esac
-}
-
-validate_country() {
-    local input="$1"
-    if [[ -z "${VALID_COUNTRIES:-}" ]]; then
-        VALID_COUNTRIES=$(reflector --list-countries | tr '[:upper:]' '[:lower:]')
-    fi
-    local lower_input
-    lower_input=$(echo "$input" | tr '[:upper:]' '[:lower:]')
-    
-    if echo "$VALID_COUNTRIES" | grep -qF "$lower_input"; then
-        return 0
-    else
-        if [[ ${#lower_input} -eq 2 ]]; then return 0; fi
-        return 1
+# Prints a country name, or nothing when the lookup fails or returns junk
+# (rate-limit notices, HTML error pages).
+detect_country_by_api() {
+    local name
+    name=$(curl -fsS --max-time 5 https://ipapi.co/country_name 2>/dev/null) || return 0
+    if [[ ${#name} -le 60 && "$name" =~ ^[A-Za-z][A-Za-z\ .\'-]*$ ]]; then
+        printf '%s' "$name"
     fi
 }
 
-run_reflector_with_retry() {
-    local target="$1"
-    local choice
-    
-    printf "${H_BLUE}[CHECK]${NC} %s '%s'... " "$MSG_VALIDATING" "$target"
-    if validate_country "$target"; then
-        printf "${H_GREEN}OK${NC}\n"
-    else
-        printf "${H_RED}FAIL${NC}\n"
-        warn "$MSG_INVALID_CTRY $target"
-        printf "%s\n" "$MSG_VALID_LIST"
-        printf "${H_YELLOW}%s ${NC}" "$MSG_SWITCH_GLOBAL"
-        read -r choice
-        choice=${choice:-Y}
-        if [[ "$choice" =~ ^[yY] ]]; then return 1; else error "$MSG_CANCEL"; fi
-    fi
-
-    local fallback
-    fallback=$(get_fallback_region "$target")
-    
-    # === Attempt 1: Target Country ===
-    printf "${H_CYAN}%s ${H_GREEN}%s${NC}\n" "$MSG_ATTEMPT_1" "$target"
-    printf "${H_BLUE}%s${NC} sudo reflector %s --age 12 --fastest 10 --country %s\n" "$MSG_CMD_PREVIEW" "${BASE_ARGS[*]}" "$target"
-    
-    if sudo reflector "${BASE_ARGS[@]}" --age 12 --fastest 10 --country "$target" | sudo tee "$MIRRORLIST"; then
+# Downloads the mirror status once (reflector caches it in ~/.cache for five
+# minutes, so the ranking run below reuses it) and keeps the country table.
+fetch_country_table() {
+    local reason
+    log "$MSG_FETCHING"
+    if reflector --list-countries >"$TMP_DIR/countries" 2>"$TMP_DIR/countries.err"; then
         return 0
     fi
+    # reflector prints a Python traceback here; keep only its final line.
+    reason=$(grep -v '^[[:space:]]' "$TMP_DIR/countries.err" | grep -v '^Traceback' | tail -n 1)
+    reason=${reason#*Error: }
+    reason=${reason#\'}
+    reason=${reason%\'}
+    reason=${reason#failed to retrieve mirrorstatus data: }
+    printf "%s[ERROR]%s %s\n" "$H_RED" "$NC" "$MSG_FETCH_FAIL" >&2
+    [[ -n "$reason" ]] && printf "        %s %s\n" "$MSG_REASON" "$reason" >&2
+    exit 1
+}
 
-    # === Attempt 2: Regional Fallback ===
-    if [[ -n "$fallback" ]]; then
-        warn "$MSG_FAIL_RETRY"
-        printf "${H_CYAN}%s ${H_GREEN}%s${NC}\n" "$MSG_ATTEMPT_2" "$fallback"
-        printf "${H_BLUE}%s${NC} sudo reflector %s --age 24 --fastest 10 --download-timeout 5 --country %s\n" "$MSG_CMD_PREVIEW" "${BASE_ARGS[*]}" "$fallback"
-        
-        if sudo reflector "${BASE_ARGS[@]}" --age 24 --fastest 10 --download-timeout 5 --country "$fallback" | sudo tee "$MIRRORLIST"; then
-            return 0
-        fi
-    fi
-
-    # === Attempt 3: Global (Returns 1 to trigger main loop fallback) ===
-    return 1
+# Prints the canonical country name for a name or code (case-insensitive).
+# Table lines look like "Hong Kong        HK     4" after a two-line header.
+resolve_country() {
+    awk -v q="$1" '
+        NR > 2 && NF >= 3 {
+            code = $(NF - 1)
+            name = $0
+            sub(/[[:space:]]+[^[:space:]]+[[:space:]]+[0-9]+[[:space:]]*$/, "", name)
+            if (tolower(name) == tolower(q) || tolower(code) == tolower(q)) {
+                print name; found = 1; exit
+            }
+        }
+        END { exit !found }
+    ' "$TMP_DIR/countries"
 }
 
 # --- Main Execution ---
 
 MANUAL_COUNTRY=""
-
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         -c|--country)
             if [[ -n "${2:-}" ]]; then MANUAL_COUNTRY="$2"; shift 2
             else error "Missing argument for --country"; fi ;;
-        *) printf "Unknown option: %s\n" "$1"; usage; exit 1 ;;
+        *) printf "Unknown option: %s\n" "$1" >&2; usage; exit 1 ;;
     esac
 done
 
-printf "\n${H_CYAN}=== Arch Linux Mirror Updater ===${NC}\n"
+printf "\n%s=== Arch Linux Mirror Updater ===%s\n" "$H_CYAN" "$NC"
 
-# 1. Determine Target
+# 1. reflector is required for everything below
+command -v reflector >/dev/null 2>&1 || error "$MSG_NO_REFLECTOR"
+
+TMP_DIR=$(mktemp -d) || exit 1
+
+# 2. Determine target
 if [[ -n "$MANUAL_COUNTRY" ]]; then
-    TARGET_COUNTRY="$MANUAL_COUNTRY"
-    log "$MSG_MANUAL_SET ${H_GREEN}$TARGET_COUNTRY${NC}"
+    TARGET="$MANUAL_COUNTRY"
 else
     log "$MSG_DETECTING"
     DETECTED=$(detect_country_by_timezone)
-    if [[ "$DETECTED" == "Unknown" ]]; then
-        warn "$MSG_TRY_API"
-        API_RESULT=$(detect_country_by_api)
-        if [[ -n "$API_RESULT" ]] && [[ ! "$API_RESULT" =~ "error" ]]; then DETECTED="$API_RESULT"; fi
+    if [[ -z "$DETECTED" ]]; then
+        log "$MSG_TRY_API"
+        DETECTED=$(detect_country_by_api)
     fi
-    
-    if [[ "$DETECTED" == "Unknown" ]] || [[ -z "$DETECTED" ]]; then
-        warn "$MSG_WARN_GLOBAL"
-        TARGET_COUNTRY=""
+    [[ -n "$DETECTED" ]] || error "$MSG_NO_LOCATION"
+
+    printf "%s%s %s%s%s. %s " "$H_YELLOW" "$MSG_DETECTED" "$H_CYAN" "$DETECTED" "$NC" "$MSG_CONFIRM"
+    read -r CONFIRM || CONFIRM=""
+    if [[ -z "$CONFIRM" || "$CONFIRM" =~ ^[yY] ]]; then
+        TARGET="$DETECTED"
     else
-        printf "${H_YELLOW}%s ${H_CYAN}%s${NC}. %s " "$MSG_DETECTED" "$DETECTED" "$MSG_CONFIRM"
-        read -r CONFIRM
-        CONFIRM=${CONFIRM:-Y}
-        if [[ "$CONFIRM" =~ ^[yY] ]]; then TARGET_COUNTRY="$DETECTED"
-        else
-            printf "${H_YELLOW}%s ${NC}" "$MSG_INPUT_MANUAL"
-            read -r TARGET_COUNTRY
-        fi
+        printf "%s%s%s " "$H_YELLOW" "$MSG_INPUT_MANUAL" "$NC"
+        read -r TARGET || TARGET=""
     fi
 fi
+TARGET=$(trim "$TARGET")
+[[ -n "$TARGET" ]] || error "$MSG_ERR_EMPTY"
 
-# 2. Prepare System & Backup
+# 3. Validate every country against the live mirror status
+fetch_country_table
+
+COUNTRIES=()
+IFS=',' read -ra PARTS <<<"$TARGET"
+for part in "${PARTS[@]}"; do
+    part=$(trim "$part")
+    [[ -z "$part" ]] && continue
+    if ! name=$(resolve_country "$part"); then
+        printf "%s[ERROR]%s %s %s\n" "$H_RED" "$NC" "$MSG_INVALID_CTRY" "$part" >&2
+        printf "        %s\n" "$MSG_VALID_LIST" >&2
+        exit 1
+    fi
+    COUNTRIES+=("$name")
+done
+[[ ${#COUNTRIES[@]} -gt 0 ]] || error "$MSG_ERR_EMPTY"
+COUNTRY_ARG=$(IFS=','; printf '%s' "${COUNTRIES[*]}")
+log "$MSG_MANUAL_SET ${COUNTRY_ARG//,/, }"
+
+# 4. Ask for sudo before the long ranking run, not after it
 log "$MSG_REQ_SUDO"
-if ! sudo -v; then error "Root privileges required."; fi
+sudo -v || error "$MSG_NEED_ROOT"
 
-mkdir -p "$BACKUP_DIR"
-if cp "$MIRRORLIST" "$BACKUP_PATH" 2>/dev/null; then
-    log "$MSG_BACKUP_DONE $BACKUP_PATH"
-else
-    warn "Failed to create backup in user directory. Trying sudo..."
-    sudo cp "$MIRRORLIST" "$BACKUP_PATH"
-    log "$MSG_BACKUP_DONE $BACKUP_PATH (Root owned)"
+# 5. Rank mirrors into a temporary file
+NEW_LIST="$TMP_DIR/mirrorlist"
+log "$MSG_RANKING ${COUNTRY_ARG//,/, }"
+printf "%s%s%s reflector %s --country '%s'\n" "$H_BLUE" "$MSG_CMD_PREVIEW" "$NC" "${REFLECTOR_ARGS[*]}" "$COUNTRY_ARG"
+reflector "${REFLECTOR_ARGS[@]}" --country "$COUNTRY_ARG" --save "$NEW_LIST" \
+    || error "$MSG_REFLECTOR_FAIL"
+grep -q '^Server[[:space:]]*=' "$NEW_LIST" 2>/dev/null || error "$MSG_NO_SERVERS"
+
+# 6. Back up, then replace the system mirrorlist in one rename
+if [[ -f "$MIRRORLIST" ]]; then
+    mkdir -p "$BACKUP_DIR" && cp -f "$MIRRORLIST" "$BACKUP_PATH" || error "$MSG_BACKUP_FAIL"
 fi
+sudo install -m 644 -o root -g root "$NEW_LIST" "$MIRRORLIST.new" \
+    && sudo mv -f "$MIRRORLIST.new" "$MIRRORLIST" \
+    || { sudo rm -f "$MIRRORLIST.new"; error "$MSG_WRITE_FAIL"; }
 
-# =========================================================
-# 注册 TRAP 机制：在成功建立备份后激活 trap 监听信号
-# =========================================================
-trap cleanup EXIT INT TERM HUP QUIT
-
-# 3. Execute with Retry Logic
-SUCCESS=false
-
-if [[ -n "$TARGET_COUNTRY" ]]; then
-    if run_reflector_with_retry "$TARGET_COUNTRY"; then
-        SUCCESS=true
-    else
-        SUCCESS=false
-    fi
-fi
-
-# 4. Global Fallback
-if [[ "$SUCCESS" == "false" ]]; then
-    if [[ -z "$TARGET_COUNTRY" ]]; then warn "$MSG_WARN_NO_SET"; else warn "$MSG_FAIL_GLOBAL"; fi
-    
-    printf "${H_CYAN}%s${NC}\n" "$MSG_ATTEMPT_3"
-    printf "${H_BLUE}%s${NC} sudo reflector %s --latest 50 --fastest 10 --download-timeout 5\n" "$MSG_CMD_PREVIEW" "${BASE_ARGS[*]}"
-    
-    if sudo reflector "${BASE_ARGS[@]}" --latest 50 --fastest 10 --download-timeout 5 | sudo tee "$MIRRORLIST"; then
-        SUCCESS=true
-    fi
-fi
-
-# 5. Result Handling & Integrity Check
-if [[ "$SUCCESS" == "true" ]]; then
-    # CRITICAL CHECK: Verify file is not empty
-    if [[ ! -s "$MIRRORLIST" ]]; then
-        printf "\n"
-        error "$MSG_ERR_FILE_EMPTY" # 触发 error 会以 exit 1 退出，被 trap 捕获并恢复文件
-    else
-        printf "\n"
-        printf "${H_BLUE}%s${NC} %s\n" "$MSG_FINAL_BACKUP" "$BACKUP_PATH"
-        
-        # 标记完全成功，此后触发 exit 0 退出时，trap 不会进行回滚恢复
-        SCRIPT_SUCCESS=true 
-        exit 0
-    fi
-fi
-
-# Failure Fallback
 printf "\n"
-# 直接抛出错误，由于包含 exit 1，会自动触发上方的 trap 进行镜像源文件恢复
-error "$MSG_FAIL_FINAL"
+success "$MSG_DONE $MIRRORLIST"
+grep '^Server' "$MIRRORLIST" | sed 's/^/    /'
+[[ -f "$BACKUP_PATH" ]] && log "$MSG_BACKUP_DONE $BACKUP_PATH"
+exit 0
