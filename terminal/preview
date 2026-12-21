@@ -38,6 +38,25 @@ CATEGORY="${MIME%%/*}"
 
 echo -e "\x1b[1;36m[Type: $MIME]\x1b[0m"
 
+show_text() {
+  # 特殊处理 JSON；内容不合法时按普通文本显示
+  if [[ "$MIME" == *json || "$1" == *.json ]] && command -v jq &>/dev/null && jq -e . "$1" &>/dev/null; then
+    jq -C . "$1" | less -R
+  elif command -v bat &>/dev/null; then
+    bat --color=always --style=header,grid "$1"
+  else
+    cat "$1"
+  fi
+}
+
+show_archive() {
+  # bsdtar (libarchive) 能直接列出 tar.zst / tar.xz / 7z / zip / rar 等；不是归档的单文件压缩交给 7z
+  bsdtar -tvf "$1" 2>/dev/null && return
+  command -v 7z &>/dev/null && 7z l "$1" && return
+  command -v als &>/dev/null && als "$1" && return # atool
+  echo "Archive file."
+}
+
 # === 分类处理 ===
 
 case "$CATEGORY" in
@@ -83,15 +102,7 @@ audio)
 
 # 4. 文本：使用 bat 高亮显示
 text)
-  # 特殊处理 JSON
-  if [[ "$MIME" == "application/json" ]] || [[ "$FILE" == *.json ]]; then
-    jq -C . "$FILE" | less -R
-  # 默认文本
-  elif command -v bat &>/dev/null; then
-    bat --color=always --style=header,grid "$FILE"
-  else
-    cat "$FILE"
-  fi
+  show_text "$FILE"
   ;;
 
 # 5. 其他特殊类型
@@ -107,21 +118,18 @@ application)
     fi
     ;;
   # 压缩包: 列出内容
-  *zip | *rar | *7z | *tar* | *x-bzip* | *x-gzip*)
-    if command -v als &>/dev/null; then # atool
-      als "$FILE"
-    elif command -v 7z &>/dev/null; then
-      7z l "$FILE"
-    elif command -v tar &>/dev/null; then
-      tar -tf "$FILE"
-    else
-      echo "Archive file."
-    fi
+  *zip | *rar | *x-7z* | *tar* | *x-bzip* | *x-gzip* | *zstd | *x-xz | *x-lzma | *x-lz4 | *x-lzip)
+    show_archive "$FILE"
     ;;
-  # 二进制/未知: Hex 视图，防止炸终端
   *)
-    echo "Binary file detected. Showing Hex dump:"
-    xxd "$FILE" | head -n 20
+    # JSON、JavaScript、字幕、ini 等的类型也是 application/*，但内容是文本
+    if [[ "$(file -bL --mime-encoding "$FILE")" != "binary" ]]; then
+      show_text "$FILE"
+    else
+      # 二进制/未知: Hex 视图，防止炸终端
+      echo "Binary file detected. Showing Hex dump:"
+      xxd "$FILE" | head -n 20
+    fi
     ;;
   esac
   ;;
