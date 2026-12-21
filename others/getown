@@ -20,6 +20,8 @@ function get_msg() {
             link)       echo "链接" ;;
             other)      echo "特殊文件" ;;
             not_found)  echo "路径不存在" ;;
+            protected)  echo "系统目录，已拒绝" ;;
+            aborted)    echo "没有修改任何文件。请只指定需要的子目录或文件。" ;;
             success)    echo "成功获取" ;;
             fail)       echo "操作失败" ;;
         esac
@@ -32,6 +34,8 @@ function get_msg() {
             link)       echo "Symlink" ;;
             other)      echo "Special" ;;
             not_found)  echo "Not found" ;;
+            protected)  echo "System directory, refused" ;;
+            aborted)    echo "Nothing was changed. Specify only the subdirectory or file you need." ;;
             success)    echo "Success" ;;
             fail)       echo "Failed" ;;
         esac
@@ -50,7 +54,43 @@ if [ -n "$DISPLAY" ] || [ -n "$WAYLAND_DISPLAY" ]; then
     HAS_GUI=true
 fi
 
-# --- 3. 自动提权机制 (Polkit / Sudo 自动判断与自调用) ---
+# 【修复重点】：恢复到用户执行命令时的目录 (pkexec 会把目录重置为 /)，之后才能解析相对路径
+if [ -n "$GETOWN_PWD" ]; then
+    cd "$GETOWN_PWD" || exit 1
+fi
+
+# --- 3. 系统目录保护 ---
+# 递归修改这些目录的所有者会让 sudo、systemd、pacman 等失效。
+# 只拒绝目录：单个文件、/usr/local、/mnt、/opt/xxx、/var/www 之类仍然可以处理。
+is_protected_dir() {
+    local path
+    path=$(realpath -- "$1" 2>/dev/null) || return 1
+    [ -d "$path" ] || return 1
+    case "$path" in
+        /usr/local|/usr/local/*) return 1 ;;
+        /|/home|/opt|/root|/run|/tmp|/var|/var/lib|/var/cache|/var/log) return 0 ;;
+        /usr|/usr/*|/etc|/etc/*|/boot|/boot/*|/efi|/efi/*) return 0 ;;
+        /dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/var/lib/pacman|/var/lib/pacman/*|/var/lib/systemd|/var/lib/systemd/*) return 0 ;;
+    esac
+    return 1
+}
+
+REFUSED=0
+for ITEM in "$@"; do
+    if is_protected_dir "$ITEM"; then
+        echo "[✘ $(get_msg protected)] $ITEM" >&2
+        REFUSED=1
+    fi
+done
+if [ "$REFUSED" -eq 1 ]; then
+    get_msg aborted >&2
+    if $HAS_GUI && command -v notify-send >/dev/null 2>&1 && [ "$EUID" -ne 0 ]; then
+        notify-send -u critical -a "Getown" "$(get_msg protected)" "$(get_msg aborted)" >/dev/null 2>&1 || true
+    fi
+    exit 1
+fi
+
+# --- 4. 自动提权机制 (Polkit / Sudo 自动判断与自调用) ---
 if [ "$EUID" -ne 0 ]; then
     SCRIPT_PATH=$(readlink -f "$0")
     # 【修复重点】：利用 GETOWN_PWD 透传当前工作目录，防止 pkexec 将目录重置为 /
@@ -68,12 +108,7 @@ fi
 # 以下代码将在 Root 权限下执行
 # ===============================================================================
 
-# 【修复重点】：拿到 Root 权限后，第一时间恢复到用户执行命令时的目录
-if [ -n "$GETOWN_PWD" ]; then
-    cd "$GETOWN_PWD" || exit 1
-fi
-
-# --- 4. 精准确定真实用户 ---
+# --- 5. 精准确定真实用户 ---
 if [ -n "$PKEXEC_UID" ]; then
     REAL_UID="$PKEXEC_UID"
     REAL_USER=$(id -un "$PKEXEC_UID")
@@ -94,9 +129,9 @@ echo " Target User  : $REAL_USER (UID: $REAL_UID)"
 echo " Target Group : $REAL_GROUP"
 echo "======================================"
 
-# --- 5. 批量处理与自动分类 ---
+# --- 6. 批量处理与自动分类 ---
 for ITEM in "$@"; do
-    if [ ! -e "$ITEM" ]; then
+    if [ ! -e "$ITEM" ] && [ ! -h "$ITEM" ]; then
         echo "[✘ $(get_msg not_found)] $ITEM"
         continue
     fi
@@ -113,7 +148,7 @@ for ITEM in "$@"; do
     fi
 
     # 核心操作：递归修改所有权
-    if chown -R "${REAL_USER}:${REAL_GROUP}" "$ITEM"; then
+    if chown -R "${REAL_USER}:${REAL_GROUP}" -- "$ITEM"; then
         echo "[✔ $(get_msg success)] ($TYPE) $ITEM"
         ((SUCCESS_COUNT++))
     else
@@ -122,7 +157,7 @@ for ITEM in "$@"; do
     fi
 done
 
-# --- 6. 桌面气泡通知 ---
+# --- 7. 桌面气泡通知 ---
 if $HAS_GUI && command -v notify-send >/dev/null 2>&1; then
     if $LANG_CN; then
         MSG_TITLE="获取所有权完成"
