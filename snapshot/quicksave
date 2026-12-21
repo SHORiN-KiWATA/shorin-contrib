@@ -34,7 +34,7 @@ if [[ "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" =~ zh_CN ]]; then
     MSG_SAVE_FAIL="存档失败，请检查环境或权限"
     
     MSG_DEL_OK="快照删除成功"
-    MSG_DEL_BODY="已删除配置 [%s] 中的快照 #%s"
+    MSG_DEL_BODY="已删除快照 #%s (配置 [%s])"
     MSG_DEL_ALL_BODY="已清空配置 [%s] 中的所有快照"
     MSG_DEL_FAIL="快照删除失败"
     MSG_DEL_EMPTY="配置 [%s] 中没有可供删除的快照"
@@ -242,7 +242,8 @@ if [[ ${#OPT_DELETE[@]} -gt 0 ]]; then
 
     if [[ $is_delete_all -eq 1 ]]; then
         # 提取所有快照 ID（不包括表头和代表系统的 0 号）
-        all_ids=$(snapper -c "$DEL_TARGET" list 2>/dev/null | awk -F' *[|│] *' 'NR>2 && $1 ~ /^[0-9]+$/ && $1 != "0" {print $1}')
+        # 用 CSV 按列名读取：表格输出的 ID 是右对齐的，位数较少的 ID 前面带空格
+        all_ids=$(snapper --csvout -c "$DEL_TARGET" list --columns number 2>/dev/null | awk 'NR>1 && $1+0 > 0 {print $1+0}')
         
         if [[ -n "$all_ids" ]]; then
             # 不加引号，让 Bash 自动将换行拆分为参数传给 snapper
@@ -250,19 +251,23 @@ if [[ ${#OPT_DELETE[@]} -gt 0 ]]; then
                 notify_ok "$MSG_DEL_OK" "$(printf "$MSG_DEL_ALL_BODY" "$DEL_TARGET")"
             else
                 notify_err "$MSG_DEL_FAIL (All)"
+                exit 1
             fi
         else
             echo "$(printf "$MSG_DEL_EMPTY" "$DEL_TARGET")"
         fi
     else
         # 逐个删除指定 ID
+        del_failed=0
         for snap_id in "${OPT_DELETE[@]}"; do
             if snapper -c "$DEL_TARGET" delete "$snap_id"; then
                 notify_ok "$MSG_DEL_OK" "$(printf "$MSG_DEL_BODY" "$snap_id" "$DEL_TARGET")"
             else
                 notify_err "$MSG_DEL_FAIL (ID: $snap_id)"
+                del_failed=1
             fi
         done
+        [[ $del_failed -eq 0 ]] || exit 1
     fi
     exit 0
 fi
