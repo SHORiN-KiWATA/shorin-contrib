@@ -115,6 +115,7 @@ fi
 GRUB_CONF="/etc/default/grub"
 INSTALL_MINEGRUB=false
 SKIP_THEME=false
+FAILED=false
 
 if [ "$USER_CHOICE" -eq "$SKIP_IDX" ]; then
     SKIP_THEME=true
@@ -143,9 +144,10 @@ if [ "$SKIP_THEME" == "true" ]; then
     log "Cloning Lxtharia/double-minegrub-menu..."
     if exe git clone --depth 1 "https://github.com/Lxtharia/double-minegrub-menu.git" "$TEMP_MG_DIR"; then
         ( cd "$TEMP_MG_DIR" || exit 1; chmod +x install.sh; ./install.sh )
-        [ $? -eq 0 ] && success "Minegrub installed." || error "Minegrub install failed."
+        [ $? -eq 0 ] && success "Minegrub installed." || { error "Minegrub install failed."; FAILED=true; }
     else
         error "Failed to clone repository."
+        FAILED=true
     fi
     [ -n "$TEMP_MG_DIR" ] && rm -rf "$TEMP_MG_DIR"
     
@@ -168,5 +170,12 @@ else
 fi
 
 log "Regenerating GRUB configuration..."
-exe env LANG=en_US.UTF-8 LANGUAGE=en_US.UTF-8 grub-mkconfig -o /boot/grub/grub.cfg
+if ! exe env LANG=en_US.UTF-8 LANGUAGE=en_US.UTF-8 grub-mkconfig -o /boot/grub/grub.cfg; then
+    error "grub-mkconfig failed. See the messages above."
+    FAILED=true
+fi
+
+if [ "$FAILED" == "true" ]; then
+    exit 1
+fi
 success "All done!"
