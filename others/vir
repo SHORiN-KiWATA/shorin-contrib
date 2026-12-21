@@ -6,8 +6,8 @@
 # 支持功能:
 #   1. 纯净边框美学，严格左对齐 (保证在任何终端宽度下不错位)
 #   2. 运行中的虚拟机置顶排布 (绿色)，已关机的靠后排布 (暗色)
-#   3. [Enter] 软启停：启动关机的虚拟机，平滑关闭运行中的虚拟机
-#   4. [S] 强制断电：直接摧毁进程，解决卡死问题
+#   3. [Enter] 软启停：启动关机的虚拟机，恢复暂停的虚拟机，平滑关闭运行中的虚拟机
+#   4. [S] 强制断电：直接摧毁进程，解决卡死问题 (暂停、关机中的虚拟机也有效)
 #   5. [r] 软重启：发送 ACPI 重启信号，平滑重启
 #   6. [R] 强制重启：(Shift + r) 强制重置虚拟机状态
 #   7. [o] 打开界面：通过 virt-viewer --attach 独立后台运行
@@ -65,6 +65,8 @@ elif [[ "${1:-}" == "_internal_toggle" ]]; then
             sleep 0.5
         done
         
+    elif [[ "$state" == "paused" ]]; then
+        virsh -c "$URI" resume "$name" >/dev/null 2>&1 || true
     else
         virsh -c "$URI" start "$name" >/dev/null 2>&1 || true
     fi
@@ -73,7 +75,7 @@ elif [[ "${1:-}" == "_internal_toggle" ]]; then
 elif [[ "${1:-}" == "_internal_force_off" ]]; then
     name=$(echo "$2" | xargs)
     state=$(echo "$3" | xargs)
-    if [[ "$state" == "running" ]]; then
+    if [[ "$state" != "shut off" ]]; then
         # 强制拔掉电源 (Shift + s 触发)
         virsh -c "$URI" destroy "$name" >/dev/null 2>&1 || true
     fi
@@ -91,7 +93,7 @@ elif [[ "${1:-}" == "_internal_reboot" ]]; then
 elif [[ "${1:-}" == "_internal_force_reboot" ]]; then
     name=$(echo "$2" | xargs)
     state=$(echo "$3" | xargs)
-    if [[ "$state" == "running" ]]; then
+    if [[ "$state" != "shut off" ]]; then
         # 强制重启 (重置电源)
         virsh -c "$URI" reset "$name" >/dev/null 2>&1 || true
     fi
@@ -100,7 +102,7 @@ elif [[ "${1:-}" == "_internal_force_reboot" ]]; then
 elif [[ "${1:-}" == "_internal_open" ]]; then
     name=$(echo "$2" | xargs)
     state=$(echo "$3" | xargs)
-    if [[ "$state" == "running" ]]; then
+    if [[ "$state" != "shut off" ]]; then
         setsid "$VIEWER_CMD" --attach -c "$URI" "$name" >/dev/null 2>&1 &
     fi
     exit 0
