@@ -480,7 +480,8 @@ unless_running() {   # REGEX FUNCTION [ARGS...]
   "$@"
 }
 
-# 给定路径占用的字节数。有读不了的子目录时 du 会返回非零，但合计仍然可用
+# 给定路径占用的字节数。有读不了的子目录时 du 会返回非零，但其余部分的合计仍然可用；
+# makepkg 的 pkg 目录权限是 111，自己也读不了，要加 --sudo 才能算准
 bytes_of() {   # [--sudo] PATH...
   local -a cmd=(du) paths=()
   local p
@@ -668,17 +669,19 @@ scan_package_cache() {
 
 clean_package_cache() {
   local before rc=0
+  local -a stale=()
   # pacman 正在运行时，缓存里可能有它马上要安装的软件包
   if [[ -e "$DB_PATH/db.lck" ]]; then echo "${MSG[PACMAN_BUSY]}" >&2; return 1; fi
   before=$(bytes_of --sudo "${PAC_CACHE_DIRS[@]}")
+  # 中断的下载留下的临时目录。要先删：pacman -Scc 删不了目录，遇到时会返回失败
+  sudo find "${PAC_CACHE_DIRS[@]}" -mindepth 1 -maxdepth 1 -type d -name 'download-*' -exec rm -rf -- {} + || rc=1
   if is_all; then
     # -Scc 的"删除全部文件"默认为否，--noconfirm 会直接跳过，所以要回答 y
     sudo pacman -Scc < <(yes 2>/dev/null) || rc=1
   else
-    stale_packages | sudo xargs -rd '\n' rm -f -- || rc=1
+    mapfile -t stale < <(stale_packages)         # 重新计算：刚卸载的软件包也算进来
+    if (( ${#stale[@]} > 0 )); then printf '%s\n' "${stale[@]}" | sudo xargs -rd '\n' rm -f -- || rc=1; fi
   fi
-  # 中断的下载留下的临时目录
-  sudo find "${PAC_CACHE_DIRS[@]}" -mindepth 1 -maxdepth 1 -type d -name 'download-*' -exec rm -rf -- {} + || rc=1
   FREED=$(( before - $(bytes_of --sudo "${PAC_CACHE_DIRS[@]}") ))
   return "$rc"
 }
@@ -712,7 +715,7 @@ scan_aur() {
     done
     (( count > 0 )) || { nothing "${MSG[L_AUR]}"; return; }
     msg N_AUR_ALL "$count"
-    add_row "$(bytes_of "${roots[@]}")" "${MSG[L_AUR]}" "$REPLY" empty_dirs "${roots[@]}"
+    add_row "$(bytes_of --sudo "${roots[@]}")" "${MSG[L_AUR]}" "$REPLY" empty_dirs "${roots[@]}"
     return
   fi
 
@@ -740,11 +743,11 @@ scan_aur() {
   done
   if (( ${#removed[@]} > 0 )); then
     join "$SEP" "${names[@]}"; msg N_AUR "${#names[@]}" "$REPLY"
-    add_row "$(bytes_of "${removed[@]}")" "${MSG[L_AUR]}" "$REPLY" remove_paths "${removed[@]}"
+    add_row "$(bytes_of --sudo "${removed[@]}")" "${MSG[L_AUR]}" "$REPLY" remove_paths "${removed[@]}"
   fi
   if (( ${#junk[@]} > 0 )); then
     msg N_AUR_BUILD "$count"
-    add_row "$(bytes_of "${junk[@]}")" "${MSG[L_AUR_BUILD]}" "$REPLY" remove_paths "${junk[@]}"
+    add_row "$(bytes_of --sudo "${junk[@]}")" "${MSG[L_AUR_BUILD]}" "$REPLY" remove_paths "${junk[@]}"
   fi
   (( ${#removed[@]} + ${#junk[@]} > 0 )) || nothing "${MSG[L_AUR]}"
 }
@@ -763,7 +766,7 @@ scan_pac() {
   builds=("$root"/build/*/)
   if (( ${#builds[@]} > 0 )); then
     msg N_PAC_BUILD "${#builds[@]}"
-    size_later "$root/build"
+    size_later --sudo "$root/build"
     add_row -1 "${MSG[L_PAC_BUILD]}" "$REPLY" unless_running "$PAC_PROCESS" empty_dirs "$root/build"
   fi
 
@@ -1266,7 +1269,8 @@ run_row() {
   else
     freed=${FREED:-0}
     (( freed < 0 )) && freed=0
-    reason=$(grep -v '^[[:space:]]*$' "$TMP/err" | tail -1)
+    reason=$(grep -iE '^(error|错误)' "$TMP/err" | tail -1)
+    [[ -n "$reason" ]] || reason=$(grep -v '^[[:space:]]*$' "$TMP/err" | tail -1)
     clear_status
     print_row "$RED$FAIL_MARK$NC" "$(( freed > 0 ? freed : -1 ))" "$label" "$reason"
     FAILED_LABELS+=("$label")
@@ -1311,19 +1315,22 @@ header="  $BOLD${MSG[TITLE]}$NC $DIM·$NC $color${MSG[MODE_$MODE]}$NC"
 [[ "$DRY_RUN" == true ]] && header+=" $DIM·$NC $YELLOW${MSG[PREVIEW]}$NC"
 printf '\n%s %s· %s%s\n' "$header" "$DIM" "$REPLY" "$NC"
 
-if ! sudo -n true 2>/dev/null; then
+# 询问之前的 sudo 都不给标准输入：它会把终端里提前输入的内容转交给子命令，后面的确认就读不到了
+if ! sudo -n true </dev/null 2>/dev/null; then
   printf '\n'; note_line "${MSG[NEED_SUDO]}"
   sudo -v || die "${MSG[SUDO_FAIL]}"
 fi
-( while true; do sudo -n true; sleep 60; done ) >/dev/null 2>&1 &
+( while true; do sudo -n true; sleep 60; done ) </dev/null >/dev/null 2>&1 &
 SUDO_PID=$!
 
-scan_packages
-GROUP=${MSG[G_PKG]};   scan_package_cache; scan_aur; scan_pac
-GROUP=${MSG[G_SYS]};   scan_journal; scan_coredumps; scan_flatpak; scan_snapshots
-GROUP=${MSG[G_FILES]}; scan_trash; scan_thumbnails; scan_media; scan_desktop_history
-GROUP=${MSG[G_DEV]};   scan_dev
-GROUP=${MSG[G_APP]};   scan_apps
+{
+  scan_packages
+  GROUP=${MSG[G_PKG]};   scan_package_cache; scan_aur; scan_pac
+  GROUP=${MSG[G_SYS]};   scan_journal; scan_coredumps; scan_flatpak; scan_snapshots
+  GROUP=${MSG[G_FILES]}; scan_trash; scan_thumbnails; scan_media; scan_desktop_history
+  GROUP=${MSG[G_DEV]};   scan_dev
+  GROUP=${MSG[G_APP]};   scan_apps
+} </dev/null
 collect_sizes
 clear_status
 sort_rows
