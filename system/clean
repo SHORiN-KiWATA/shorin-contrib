@@ -2,55 +2,55 @@
 # 描述： 清理系统
 # Description: Clean system
 
-# 【模式说明 / Modes】
-#   clean          日常模式：只删除可再生的缓存和用户已丢弃的内容
-#   clean dev      开发模式：日常模式 + 各开发工具的全局缓存 (仅使用工具官方清理命令)
-#   clean all      激进模式：开发模式 + 完全清空软件包缓存、AUR 克隆、应用/浏览器缓存、
-#                  桌面索引、剪贴板历史、已卸载 Flatpak 残留、全部 Btrfs 快照 (保留 before 节点)
-#   --dry-run      仅列出将删除的内容与预计释放空间，不执行任何删除
+# 【流程 / Flow】
+#   扫描 -> 列出清单 (每项的实际大小) -> 确认 -> 逐项清理并报告结果
 #
-# 【日常模式功能 / Default mode】
-# 1. 移除孤儿软件包与无主 debug 符号包 (先列出完整清单并单独确认)
-# 2. 清理软件包缓存 (仅保留已安装版本；all 模式完全清空)
-# 3. 清理 AUR 构建残留 (删除未安装的克隆及已安装克隆中的 src/pkg/构建产物，保留 git 仓库)
-# 4. 清理 systemd 日志 (先轮转再按 2 周 / 300M 收缩)
-# 5. 清理崩溃转储 (systemd coredump)
-# 6. 清空回收站 (含外置磁盘 .Trash-UID) 与 30 天前的缩略图
-# 7. 移除未使用的 Flatpak 运行时
-# 8. 清理截图与录屏文件 (默认仅删除 7 天前的文件，--media-days 可调)
-# 9. 清理旧 Btrfs 快照 (number / timeline / empty-pre-post) 与 btrfs-assistant 冗余备份子卷
+# 【模式 / Modes】
+#   clean          日常模式：只删除可再生的缓存和用户已丢弃的内容
+#   clean dev      开发模式：日常模式 + 各开发工具的全局缓存
+#   clean all      激进模式：开发模式 + 完全清空软件包缓存、AUR 克隆、应用/浏览器缓存、
+#                  桌面索引、剪贴板历史、已卸载 Flatpak 残留、全部 Btrfs 快照 (保留 Before 节点)
+#   --dry-run      只列出清单，不删除任何内容
+#
+# 【日常模式清理的内容】
+#   软件包    软件包缓存 (保留已安装版本)、AUR 构建残留 (保留已安装软件的 git 仓库)
+#   系统      systemd 日志 (保留 2 周且不超过 300 MiB)、崩溃转储、未使用的 Flatpak 运行时、
+#             旧 Btrfs 快照 (snapper 的 number / timeline / empty-pre-post)、btrfs-assistant 旧备份子卷
+#   个人文件  回收站 (含外置磁盘)、30 天前的缩略图、7 天前的截图和录屏 (--media-days 可调)
+#   孤儿软件包单独列出完整清单，单独确认
 #
 # 【安全原则 / Safety】
-# - 路径从 pacman-conf / paru.conf / yay -Pg / xdg-user-dir 读取，不写死
-# - 开发缓存只用工具自带的 prune 命令，从不进入项目目录
-# - 正在运行的应用其缓存目录跳过
-# - 删除软件包前逐个列出名称/体积/说明并单独确认 (--yes 跳过该确认)
-# - all 模式总是需要确认 (--yes 无效)
-# - 按实际删除的文件体积统计，结尾给出可用空间变化
-#   (Btrfs 上被快照引用的数据要等快照删除后才真正释放)
+#   - 路径从 pacman-conf / paru.conf / yay -Pg / xdg-user-dir 读取，不写死
+#   - 从不进入项目目录；正在运行的应用不清理其缓存
+#   - 卸载软件包前列出 pacman 实际会移除的全部软件包，包括连带卸载的依赖 (--yes 跳过确认)
+#   - all 模式总是需要确认 (--yes 无效)；读不到输入 (EOF) 一律视为"否"
+#   - 单项失败不影响其他项，结尾列出没有成功的项目
 
-set -euo pipefail
+# 不使用 set -e：单项失败要记录下来并继续，不能让整个清理中途退出
+set -uo pipefail
 
-# ------------------------------
-# 1. Defaults & language
-# ------------------------------
+# ======================================================================
+# 1. 参数与语言
+# ======================================================================
 MODE="normal"        # normal | dev | all
-SKIP_CONFIRM=false
+ASSUME_YES=false
 DRY_RUN=false
 MEDIA_DAYS=7
-JOURNAL_KEEP_TIME="2weeks"
-JOURNAL_KEEP_SIZE="300M"
+JOURNAL_DAYS=14
+JOURNAL_MAX_MIB=300
 THUMB_DAYS=30
+MIN_SHOWN=$(( 1024 * 1024 ))            # 小于 1 MiB 的项目照常清理，但不单独列出
+MIN_APP_SHOWN=$(( 50 * 1024 * 1024 ))   # 应用缓存小于 50 MiB 的合并成一行
 
-if [[ "${LC_MESSAGES:-${LANG:-}}" == *zh_CN* ]]; then
-  UI_LANG="zh"
-else
-  UI_LANG="en"
+# 按 gettext 的优先级判断：LC_ALL > LC_MESSAGES > LANG；非 C/POSIX 时 LANGUAGE 优先
+MSG_LOCALE="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
+if [[ -n "${LANGUAGE:-}" && ! "$MSG_LOCALE" =~ ^(C|POSIX)?(\.|$) ]]; then
+  MSG_LOCALE="${LANGUAGE%%:*}"
 fi
+UI_LANG="en"
+# Linux 控制台 (tty) 没有中文字体
+[[ "$MSG_LOCALE" == zh_CN* && "${TERM:-}" != linux ]] && UI_LANG="zh"
 
-# ------------------------------
-# 2. Argument parsing
-# ------------------------------
 usage() {
   cat <<EOF
 Usage: $(basename "$0") [mode] [options]
@@ -59,893 +59,1141 @@ Modes:
   (none)             Daily cleanup: regenerable caches, trash, old logs
   dev, --dev         Daily + developer tool caches (npm, pnpm, pip, uv, cargo, go, docker ...)
   all, --all         Aggressive: dev + full package/AUR caches, app & browser caches,
-                     desktop indexes, clipboard history, ALL btrfs snapshots (keeps 'before' nodes)
+                     desktop indexes, clipboard history, ALL btrfs snapshots (keeps 'Before' nodes)
 
 Options:
-  --dry-run, -n      Only list what would be removed and the estimated space
-  --yes, -y          Skip confirmations, incl. the orphan removal list (normal/dev; 'all' always asks)
+  --dry-run, -n      Only list what would be removed and how much space it takes
+                     (long lists are cut to the terminal width; add '| cat' for all of it)
+  --yes, -y          Skip confirmations, incl. package removal (normal/dev; 'all' always asks)
   --media-days N     Only delete screenshots/recordings older than N days (default 7, 0 = all)
   --ui-lang zh|en    Force UI language (default: auto)
   --help, -h         Show this help and exit
 EOF
 }
 
+die_usage() { printf 'Error: %s\n\n' "$1" >&2; usage >&2; exit 1; }
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-  --ui-lang) [[ "${2:-}" =~ ^(zh|en)$ ]] && UI_LANG="$2" && shift 2 || { echo "Error: --ui-lang requires zh or en."; exit 1; } ;;
   all | --all) MODE="all"; shift ;;
   dev | --dev) [[ "$MODE" == "all" ]] || MODE="dev"; shift ;;
   --dry-run | -n) DRY_RUN=true; shift ;;
-  --yes | -y) SKIP_CONFIRM=true; shift ;;
-  --media-days) [[ "${2:-}" =~ ^[0-9]+$ ]] && MEDIA_DAYS="$2" && shift 2 || { echo "Error: --media-days requires a number."; exit 1; } ;;
+  --yes | -y) ASSUME_YES=true; shift ;;
+  --media-days) [[ "${2:-}" =~ ^[0-9]+$ ]] || die_usage "--media-days requires a number."; MEDIA_DAYS=$(( 10#$2 )); shift 2 ;;
+  --ui-lang) [[ "${2:-}" =~ ^(zh|en)$ ]] || die_usage "--ui-lang requires zh or en."; UI_LANG="$2"; shift 2 ;;
   --help | -h) usage; exit 0 ;;
-  *) echo "Unknown option: $1"; usage; exit 1 ;;
+  *) die_usage "Unknown option: $1" ;;
   esac
 done
 
-is_dev() { [[ "$MODE" == "dev" || "$MODE" == "all" ]]; }
+is_dev() { [[ "$MODE" != "normal" ]]; }
 is_all() { [[ "$MODE" == "all" ]]; }
 
-# ------------------------------
-# 3. Localization
-# ------------------------------
 declare -A MSG
 if [[ "$UI_LANG" == "zh" ]]; then
-  MSG[INTRO_HEADER]="=== Arch Linux 系统清理助手 ==="
-  MSG[MODE_NORMAL]="默认 (日常)"
-  MSG[MODE_DEV]="DEV (开发)"
-  MSG[MODE_ALL]="ALL (激进)"
-  MSG[MODE_LINE]="模式：%s"
-  MSG[PREVIEW_TAG]="[预览，不会删除任何内容]"
-  MSG[AVAIL]="可用空间：%s"
-  MSG[HELPER_USE]="包管理器：%s"
-  MSG[DESC_TITLE]="将执行以下清理："
-  MSG[DESC_1]="1. 删除孤儿软件包与无主 debug 符号包"
-  MSG[DESC_2]="2. 清理软件包缓存 (仅保留已安装版本)"
-  MSG[DESC_3]="3. 清理 AUR 构建残留 (保留 git 仓库)"
-  MSG[DESC_4]="4. 清理 systemd 日志 (轮转后保留 %s 且不超过 %s)"
-  MSG[DESC_5]="5. 清理崩溃转储 (coredump)"
-  MSG[DESC_6]="6. 清空回收站 (含外置磁盘) 和 %s 天前的缩略图"
-  MSG[DESC_7]="7. 删除未使用的 Flatpak 运行时"
-  MSG[DESC_8]="8. 清理 %s 天前的截图和屏幕录制文件"
-  MSG[DESC_8_ALL]="8. 清理全部截图和屏幕录制文件"
-  MSG[DESC_9]="9. 清理旧 Btrfs 快照 (number / timeline / empty-pre-post)"
-  MSG[DESC_DEV]="+ [DEV] 清理开发工具缓存 (npm / pnpm / yarn / bun / pip / uv / cargo / go / gradle / conda / docker / debtap ...)"
-  MSG[DESC_ALL_1]="* [ALL] 完全清空软件包缓存与 AUR 克隆，删除仅被可选依赖引用的包"
-  MSG[DESC_ALL_2]="* [ALL] 清理应用/浏览器缓存、剪贴板历史、桌面索引、已卸载 Flatpak 残留、Docker 未引用镜像"
-  MSG[DESC_ALL_3]="* [ALL] 删除全部 Btrfs 快照与备份子卷 (仅保留描述以 Before 开头的快照)"
-  MSG[DESC_HINT]="提示：clean dev 追加开发工具缓存，clean all 为激进模式，--dry-run 仅预览"
-  MSG[ASK_CONFIRM]="是否继续执行清理？[Y/n]"
-  MSG[ASK_CONFIRM_ALL]="确认执行 ALL 模式清理？[y/N]"
-  MSG[ABORT]="已取消。"
-  MSG[DONE]="系统清理完成！共删除 %s，可用空间 %s → %s"
-  MSG[DRY_DONE]="预览结束，未删除任何内容。预计可释放 %s。"
-    MSG[BTRFS_NOTE]="(Btrfs 上被快照引用的数据要等快照删除后才会真正释放)"
-  MSG[NONE]="无需清理。"
-  MSG[STEP_DONE]="已清理 %s。"
-  MSG[STEP_OK]="完成。"
-  MSG[STEP_PREVIEW]="预计可释放 %s。"
-  MSG[SUDO_FAIL]="sudo 认证失败。"
-  MSG[NO_HELPER]="未找到受支持的包管理器 (需要 paru, yay 或 pacman)"
+  SEP="、"
+  MSG[TITLE]="系统清理"
+  MSG[MODE_normal]="日常模式"
+  MSG[MODE_dev]="DEV 模式"
+  MSG[MODE_all]="ALL 模式"
+  MSG[PREVIEW]="仅预览"
+  MSG[AVAIL]="可用空间 %s"
+  MSG[NEED_SUDO]="读取系统日志、崩溃转储和快照需要管理员权限。"
+  MSG[SUDO_FAIL]="没有获得管理员权限，已退出。"
+  MSG[NO_PACMAN]="未找到 pacman，这个脚本只支持 Arch Linux 及其衍生版。"
+  MSG[SCANNING]="正在扫描 %s…"
+  MSG[CLEANING]="正在清理 %s…"
 
-  MSG[T_ORPHAN]="正在检查孤儿软件包..."
-  MSG[ORPHAN_SUMMARY]="将删除以下 %s 个软件包 (共 %s)："
-  MSG[ORPHAN_GRP_HEAD]="%s：%s 个 (%s)"
-  MSG[ORPHAN_GRP]="孤儿包 (已无其他包依赖)"
-  MSG[ORPHAN_GRP_OPT]="仅被可选依赖引用"
-  MSG[ORPHAN_GRP_DEBUG]="无主 debug 符号包"
-  MSG[ORPHAN_ASK]="确认删除以上软件包？[y/N]"
-  MSG[ORPHAN_SKIPPED]="已保留全部软件包，未删除。"
-  MSG[ORPHAN_FAIL]="删除失败：%s"
-  MSG[T_CACHE]="正在清理软件包缓存 (%s)..."
-  MSG[CACHE_ITEM]="旧版本 / 已卸载的包"
-  MSG[CACHE_ALL_ITEM]="全部 %s 个文件 (下次操作前需 pacman -Sy)"
-  MSG[T_AUR]="正在清理 AUR 构建残留..."
-  MSG[T_AUR_ALL]="正在完全清空 AUR 克隆..."
-  MSG[AUR_UNINSTALLED]="未安装的克隆：%s"
-  MSG[AUR_BUILD]="%s 个克隆的构建产物 (src / pkg / *.pkg.tar)"
-  MSG[AUR_ALL_ITEM]="%s 个目录  %s"
-  MSG[T_LOG]="正在清理 systemd 日志..."
-  MSG[LOG_ITEM]="轮转并收缩到 %s / %s (当前 %s)"
-  MSG[LOG_RESULT]="%s → %s"
-  MSG[T_CORE]="正在清理崩溃转储..."
-  MSG[CORE_ITEM]="%s 个 coredump"
-  MSG[T_TRASH]="正在清理回收站和缩略图..."
-  MSG[TRASH_ITEM]="回收站 %s"
-  MSG[THUMB_ITEM]="%s 个超过 %s 天的缩略图"
-  MSG[THUMB_ALL_ITEM]="全部 %s 个缩略图"
-  MSG[T_FLATPAK]="正在检查 Flatpak..."
-  MSG[FLATPAK_ITEM]="未使用的运行时：%s"
-  MSG[FLATPAK_ORPHAN_ITEM]="%s 个已卸载应用的残留数据：%s"
-  MSG[FLATPAK_APPCACHE_ITEM]="应用缓存 (~/.var/app/*/cache)"
-  MSG[T_MEDIA]="正在清理超过 %s 天的截图和录屏..."
-  MSG[T_MEDIA_ALL]="正在清理全部截图和录屏..."
-  MSG[MEDIA_ITEM]="%s  %s 个文件"
-  MSG[T_SNAP]="正在清理旧 Btrfs 快照..."
-  MSG[SNAP_ITEM]="[%s] cleanup number / timeline / empty-pre-post"
-  MSG[T_SNAP_ALL]="正在删除全部 Btrfs 快照 (保留 Before 节点)..."
-  MSG[SNAP_ALL_ITEM]="[%s] %s 个：%s"
-  MSG[T_BTRFS_BA]="正在检查 btrfs-assistant 备份子卷..."
-  MSG[BTRFS_BA_KEEP]="保留最新：%s"
-  MSG[T_DEV]="正在清理开发工具缓存..."
-  MSG[DOCKER_ITEM]="%s 悬空镜像与构建缓存"
-  MSG[DOCKER_ALL_ITEM]="%s 未被容器引用的镜像 (不含卷)"
-  MSG[T_APPCACHE]="正在清理应用和浏览器缓存..."
-  MSG[APPCACHE_ITEM]="%s  (%s 个缓存目录)"
-  MSG[APPCACHE_RUNNING]="%s 正在运行，跳过"
-  MSG[T_MISC]="正在清理剪贴板历史和桌面索引..."
-  MSG[CLIP_ITEM]="剪贴板历史 (cliphist)"
-  MSG[INDEX_ITEM]="桌面索引 %s (将重新建立)"
+  MSG[G_PKG]="软件包"
+  MSG[G_SYS]="系统"
+  MSG[G_FILES]="个人文件"
+  MSG[G_DEV]="开发工具缓存"
+  MSG[G_APP]="应用缓存"
+
+  MSG[L_REMOVE]="卸载软件包"
+  MSG[L_PKGCACHE]="软件包缓存"
+  MSG[L_AUR]="AUR 克隆"
+  MSG[L_AUR_BUILD]="AUR 构建产物"
+  MSG[L_JOURNAL]="系统日志"
+  MSG[L_CORE]="崩溃转储"
+  MSG[L_FLATPAK]="Flatpak 运行时"
+  MSG[L_FLATPAK_DATA]="Flatpak 残留"
+  MSG[L_FLATPAK_CACHE]="Flatpak 应用"
+  MSG[L_SNAP]="Btrfs 快照"
+  MSG[L_BACKUP]="Btrfs 备份子卷"
+  MSG[L_TRASH]="回收站"
+  MSG[L_THUMB]="缩略图"
+  MSG[L_MEDIA]="截图和录屏"
+  MSG[L_CLIP]="剪贴板历史"
+  MSG[L_INDEX]="桌面索引"
+  MSG[L_DEV]="开发工具缓存"
+  MSG[L_APP]="应用缓存"
+  MSG[L_APP_REST]="其他 %s 个应用"
+
+  MSG[N_PKGCACHE]="%s 个旧版本或已卸载软件的安装包"
+  MSG[N_PKGCACHE_ALL]="全部 %s 个，重装或降级时需要重新下载"
+  MSG[N_AUR]="%s 个未安装：%s"
+  MSG[N_AUR_ALL]="全部 %s 个，下次构建时重新下载"
+  MSG[N_AUR_BUILD]="%s 个软件的构建文件，保留 git 仓库"
+  MSG[N_JOURNAL]="现有 %s，保留 %s 天、最多 %s MiB"
+  MSG[N_CORE]="%s 个"
+  MSG[N_FLATPAK]="%s 个没有应用使用：%s"
+  MSG[N_FLATPAK_DATA]="%s 个已卸载的应用：%s"
+  MSG[N_FLATPAK_CACHE]="%s 个应用的缓存"
+  MSG[N_SNAP]="%s：按 snapper 的规则清理旧快照"
+  MSG[N_SNAP_ALL]="%s：全部 %s 个，保留 Before 节点"
+  MSG[N_BACKUP]="%s 个旧备份，保留最新的 %s"
+  MSG[N_BACKUP_ALL]="全部 %s 个"
+  MSG[N_THUMB]="%s 个，超过 %s 天"
+  MSG[N_THUMB_ALL]="全部 %s 个"
+  MSG[N_MEDIA]="%s 个，超过 %s 天"
+  MSG[N_MEDIA_ALL]="全部 %s 个"
+  MSG[N_CLIP]="cliphist 的全部记录"
+  MSG[N_INDEX]="%s，会自动重建"
+  MSG[N_CARGO]="已下载的 crate 和 git 依赖"
+  MSG[N_GO]="模块缓存和构建缓存"
+  MSG[N_GRADLE_DIST]="已下载的 Gradle 版本"
+  MSG[N_DOCKER]="悬空镜像和构建缓存"
+  MSG[N_DOCKER_ALL]="没有容器使用的镜像和构建缓存，不含卷"
+  MSG[N_CONDA]="安装包和索引缓存"
+  MSG[N_DEBTAP]="数据库，用 debtap -u 重建"
+  MSG[N_PLAYWRIGHT]="已下载的浏览器"
+
+  MSG[TOTAL]="合计"
+  MSG[TOTAL_PLUS]="合计，不含大小未知的项目"
+  MSG[SMALL]="另有 %s 项不足 1 MiB，会一并清理"
+  MSG[RUNNING]="正在运行，已跳过：%s"
+  MSG[NONE]="不需要清理：%s"
+
+  MSG[PKG_HEAD]="可以卸载的软件包"
+  MSG[PKG_COUNT]="%s 个，共 %s"
+  MSG[PKG_ORPHAN]="没有其他软件包依赖"
+  MSG[PKG_OPT]="只被可选依赖引用"
+  MSG[PKG_DEBUG]="对应软件已卸载的调试符号包"
+  MSG[PKG_DEPS]="只被上面的软件包依赖，会一起卸载"
+  MSG[PKG_ERROR]="pacman 无法卸载这些软件包：%s"
+
+  MSG[ASK_PKG]="卸载这 %s 个软件包？"
+  MSG[ASK_RUN]="开始清理？"
+  MSG[ASK_ALL]="ALL 模式的清理无法撤销，确定开始？"
+  MSG[CANCEL]="已取消，没有删除任何内容。"
+  MSG[HINT]="clean dev 还会清理开发工具缓存，clean all 还会清空全部缓存、剪贴板历史和快照"
+  MSG[PREVIEW_DONE]="以上仅为预览，没有删除任何内容。"
+  MSG[ALREADY]="没有需要清理的内容。"
+  MSG[DONE]="清理完成"
+  MSG[AVAIL_CHANGE]="可用空间 %s → %s"
+  MSG[FAILED]="没有清理成功：%s"
+  MSG[PARTIAL]="部分文件无法删除"
+  MSG[BTRFS_NOTE]="仍被快照引用的数据，要等快照删除后才会真正释放空间"
+  MSG[INTERRUPTED]="已中断。"
 else
-  MSG[INTRO_HEADER]="=== Arch Linux System Cleanup Assistant ==="
-  MSG[MODE_NORMAL]="default (daily)"
-  MSG[MODE_DEV]="DEV"
-  MSG[MODE_ALL]="ALL (aggressive)"
-  MSG[MODE_LINE]="Mode: %s"
-  MSG[PREVIEW_TAG]="[preview, nothing will be deleted]"
-  MSG[AVAIL]="Available: %s"
-  MSG[HELPER_USE]="Package manager: %s"
-  MSG[DESC_TITLE]="The following will be cleaned:"
-  MSG[DESC_1]="1. Remove orphaned packages & orphaned debug packages"
-  MSG[DESC_2]="2. Clean package cache (keep installed versions)"
-  MSG[DESC_3]="3. Clean AUR build leftovers (keep git repos)"
-  MSG[DESC_4]="4. Rotate & vacuum systemd journal (keep %s, max %s)"
-  MSG[DESC_5]="5. Remove crash dumps (coredump)"
-  MSG[DESC_6]="6. Empty Trash (incl. external drives) and thumbnails older than %s days"
-  MSG[DESC_7]="7. Remove unused Flatpak runtimes"
-  MSG[DESC_8]="8. Delete screenshots and screen records older than %s days"
-  MSG[DESC_8_ALL]="8. Delete all screenshots and screen records"
-  MSG[DESC_9]="9. Clean old btrfs snapshots (number / timeline / empty-pre-post)"
-  MSG[DESC_DEV]="+ [DEV] Clean developer tool caches (npm / pnpm / yarn / bun / pip / uv / cargo / go / gradle / conda / docker / debtap ...)"
-  MSG[DESC_ALL_1]="* [ALL] Clear ALL package cache & AUR clones, remove packages required only as optional deps"
-  MSG[DESC_ALL_2]="* [ALL] Clear app/browser caches, clipboard history, desktop indexes, uninstalled Flatpak leftovers, unused Docker images"
-  MSG[DESC_ALL_3]="* [ALL] Delete ALL btrfs snapshots & backup subvolumes (keeps snapshots described 'Before...')"
-  MSG[DESC_HINT]="Hint: 'clean dev' adds developer caches, 'clean all' is aggressive, --dry-run previews only"
-  MSG[ASK_CONFIRM]="Continue with cleanup? [Y/n]"
-  MSG[ASK_CONFIRM_ALL]="Run ALL mode cleanup? [y/N]"
-  MSG[ABORT]="Cancelled."
-  MSG[DONE]="System cleanup completed! Removed %s, available space %s → %s"
-  MSG[DRY_DONE]="Preview finished, nothing was deleted. Estimated %s to free."
-    MSG[BTRFS_NOTE]="(on btrfs, data still referenced by snapshots is released only after those snapshots are deleted)"
-  MSG[NONE]="Nothing to clean."
-  MSG[STEP_DONE]="Cleaned %s."
-  MSG[STEP_OK]="Done."
-  MSG[STEP_PREVIEW]="Estimated %s."
-  MSG[SUDO_FAIL]="Sudo authentication failed."
-  MSG[NO_HELPER]="No supported package manager found (paru, yay, or pacman required)."
+  SEP=", "
+  MSG[TITLE]="System cleanup"
+  MSG[MODE_normal]="daily mode"
+  MSG[MODE_dev]="DEV mode"
+  MSG[MODE_all]="ALL mode"
+  MSG[PREVIEW]="preview only"
+  MSG[AVAIL]="%s available"
+  MSG[NEED_SUDO]="Administrator rights are needed to read the journal, crash dumps and snapshots."
+  MSG[SUDO_FAIL]="Could not get administrator rights. Exiting."
+  MSG[NO_PACMAN]="pacman not found. This script supports Arch Linux and its derivatives only."
+  MSG[SCANNING]="Scanning %s…"
+  MSG[CLEANING]="Cleaning %s…"
 
-  MSG[T_ORPHAN]="Checking for orphaned packages..."
-  MSG[ORPHAN_SUMMARY]="The following %s packages will be removed (%s total):"
-  MSG[ORPHAN_GRP_HEAD]="%s: %s (%s)"
-  MSG[ORPHAN_GRP]="orphans (no longer required by anything)"
-  MSG[ORPHAN_GRP_OPT]="required only as optional deps"
-  MSG[ORPHAN_GRP_DEBUG]="orphaned debug packages"
-  MSG[ORPHAN_ASK]="Remove these packages? [y/N]"
-  MSG[ORPHAN_SKIPPED]="Kept all packages, nothing removed."
-  MSG[ORPHAN_FAIL]="Removal failed: %s"
-  MSG[T_CACHE]="Cleaning package cache (%s)..."
-  MSG[CACHE_ITEM]="old versions / uninstalled packages"
-  MSG[CACHE_ALL_ITEM]="all %s files (run pacman -Sy before next operation)"
-  MSG[T_AUR]="Cleaning AUR build leftovers..."
-  MSG[T_AUR_ALL]="Clearing ALL AUR clones..."
-  MSG[AUR_UNINSTALLED]="uninstalled clones: %s"
-  MSG[AUR_BUILD]="build artifacts of %s clones (src / pkg / *.pkg.tar)"
-  MSG[AUR_ALL_ITEM]="%s directories  %s"
-  MSG[T_LOG]="Vacuuming systemd journal..."
-  MSG[LOG_ITEM]="rotate and vacuum to %s / %s (currently %s)"
-  MSG[LOG_RESULT]="%s → %s"
-  MSG[T_CORE]="Removing crash dumps..."
-  MSG[CORE_ITEM]="%s coredumps"
-  MSG[T_TRASH]="Cleaning Trash and thumbnails..."
-  MSG[TRASH_ITEM]="trash %s"
-  MSG[THUMB_ITEM]="%s thumbnails older than %s days"
-  MSG[THUMB_ALL_ITEM]="all %s thumbnails"
-  MSG[T_FLATPAK]="Checking Flatpak..."
-  MSG[FLATPAK_ITEM]="unused runtimes: %s"
-  MSG[FLATPAK_ORPHAN_ITEM]="leftover data of %s uninstalled apps: %s"
-  MSG[FLATPAK_APPCACHE_ITEM]="app caches (~/.var/app/*/cache)"
-  MSG[T_MEDIA]="Cleaning screenshots and recordings older than %s days..."
-  MSG[T_MEDIA_ALL]="Cleaning all screenshots and recordings..."
-  MSG[MEDIA_ITEM]="%s  %s files"
-  MSG[T_SNAP]="Cleaning old btrfs snapshots..."
-  MSG[SNAP_ITEM]="[%s] cleanup number / timeline / empty-pre-post"
-  MSG[T_SNAP_ALL]="Deleting ALL btrfs snapshots (keeping Before nodes)..."
-  MSG[SNAP_ALL_ITEM]="[%s] %s snapshots: %s"
-  MSG[T_BTRFS_BA]="Checking btrfs-assistant backup subvolumes..."
-  MSG[BTRFS_BA_KEEP]="keeping newest: %s"
-  MSG[T_DEV]="Cleaning developer tool caches..."
-  MSG[DOCKER_ITEM]="%s dangling images & build cache"
-  MSG[DOCKER_ALL_ITEM]="%s images not used by any container (volumes untouched)"
-  MSG[T_APPCACHE]="Cleaning application and browser caches..."
-  MSG[APPCACHE_ITEM]="%s  (%s cache dirs)"
-  MSG[APPCACHE_RUNNING]="%s is running, skipped"
-  MSG[T_MISC]="Cleaning clipboard history and desktop indexes..."
-  MSG[CLIP_ITEM]="clipboard history (cliphist)"
-  MSG[INDEX_ITEM]="desktop index %s (will be rebuilt)"
+  MSG[G_PKG]="Packages"
+  MSG[G_SYS]="System"
+  MSG[G_FILES]="Your files"
+  MSG[G_DEV]="Developer caches"
+  MSG[G_APP]="App caches"
+
+  MSG[L_REMOVE]="Remove packages"
+  MSG[L_PKGCACHE]="Package cache"
+  MSG[L_AUR]="AUR clones"
+  MSG[L_AUR_BUILD]="AUR builds"
+  MSG[L_JOURNAL]="Journal"
+  MSG[L_CORE]="Crash dumps"
+  MSG[L_FLATPAK]="Flatpak runtimes"
+  MSG[L_FLATPAK_DATA]="Flatpak leftovers"
+  MSG[L_FLATPAK_CACHE]="Flatpak apps"
+  MSG[L_SNAP]="Btrfs snapshots"
+  MSG[L_BACKUP]="Btrfs backups"
+  MSG[L_TRASH]="Trash"
+  MSG[L_THUMB]="Thumbnails"
+  MSG[L_MEDIA]="Screen captures"
+  MSG[L_CLIP]="Clipboard history"
+  MSG[L_INDEX]="Desktop index"
+  MSG[L_DEV]="developer caches"
+  MSG[L_APP]="app caches"
+  MSG[L_APP_REST]="%s other apps"
+
+  MSG[N_PKGCACHE]="%s old or no longer installed"
+  MSG[N_PKGCACHE_ALL]="all %s; reinstalls download them again"
+  MSG[N_AUR]="%s not installed: %s"
+  MSG[N_AUR_ALL]="all %s; next build downloads them again"
+  MSG[N_AUR_BUILD]="build files in %s, git repos are kept"
+  MSG[N_JOURNAL]="%s now; keeps %s days, max %s MiB"
+  MSG[N_CORE]="%s in total"
+  MSG[N_FLATPAK]="%s not used by any app: %s"
+  MSG[N_FLATPAK_DATA]="%s uninstalled: %s"
+  MSG[N_FLATPAK_CACHE]="app caches (%s)"
+  MSG[N_SNAP]="%s: old ones, by snapper's rules"
+  MSG[N_SNAP_ALL]="%s: all %s, keeping 'Before' nodes"
+  MSG[N_BACKUP]="%s old, keeping the newest: %s"
+  MSG[N_BACKUP_ALL]="all %s"
+  MSG[N_THUMB]="%s older than %s days"
+  MSG[N_THUMB_ALL]="all %s"
+  MSG[N_MEDIA]="%s older than %s days"
+  MSG[N_MEDIA_ALL]="all %s"
+  MSG[N_CLIP]="all cliphist entries"
+  MSG[N_INDEX]="%s, rebuilt automatically"
+  MSG[N_CARGO]="downloaded crates and git dependencies"
+  MSG[N_GO]="module cache and build cache"
+  MSG[N_GRADLE_DIST]="downloaded Gradle versions"
+  MSG[N_DOCKER]="dangling images and build cache"
+  MSG[N_DOCKER_ALL]="unused images, build cache; keeps volumes"
+  MSG[N_CONDA]="package and index caches"
+  MSG[N_DEBTAP]="database, rebuilt by debtap -u"
+  MSG[N_PLAYWRIGHT]="downloaded browsers"
+
+  MSG[TOTAL]="total"
+  MSG[TOTAL_PLUS]="total, without items of unknown size"
+  MSG[SMALL]="%s more under 1 MiB each, cleaned as well"
+  MSG[RUNNING]="Running, skipped: %s"
+  MSG[NONE]="Nothing to clean: %s"
+
+  MSG[PKG_HEAD]="Packages that can be removed"
+  MSG[PKG_COUNT]="%s, %s in total"
+  MSG[PKG_ORPHAN]="Not required by any package"
+  MSG[PKG_OPT]="Required only as optional dependencies"
+  MSG[PKG_DEBUG]="Debug symbols of packages that are gone"
+  MSG[PKG_DEPS]="Required only by the packages above, removed with them"
+  MSG[PKG_ERROR]="pacman cannot remove these packages: %s"
+
+  MSG[ASK_PKG]="Remove these packages (%s)?"
+  MSG[ASK_RUN]="Start cleaning?"
+  MSG[ASK_ALL]="ALL mode cannot be undone. Start cleaning?"
+  MSG[CANCEL]="Cancelled. Nothing was deleted."
+  MSG[HINT]="'clean dev' adds developer caches; 'clean all' also clears every cache, clipboard history and snapshots"
+  MSG[PREVIEW_DONE]="This was a preview. Nothing was deleted."
+  MSG[ALREADY]="Nothing to clean."
+  MSG[DONE]="cleaned"
+  MSG[AVAIL_CHANGE]="%s → %s available"
+  MSG[FAILED]="Not cleaned: %s"
+  MSG[PARTIAL]="some files could not be deleted"
+  MSG[BTRFS_NOTE]="Space still held by snapshots is freed once they are deleted"
+  MSG[INTERRUPTED]="Interrupted."
 fi
 
-# ------------------------------
-# 4. Colors, output & helpers
-# ------------------------------
-NC='\033[0m'; DIM='\033[2m'
-H_BLUE='\033[1;34m'; H_GREEN='\033[1;32m'; H_YELLOW='\033[1;33m'; H_RED='\033[1;31m'; H_CYAN='\033[1;36m'; C_CYAN='\033[36m'
-if [[ "$UI_LANG" == "zh" ]]; then
-  TAG_INFO="[消息]"; TAG_SUCCESS="[成功]"; TAG_WARN="[注意]"; TAG_SKIP="[跳过]"; TAG_PREVIEW="[预览]"
+# ======================================================================
+# 2. 显示
+# ======================================================================
+IS_TTY=false; [[ -t 1 ]] && IS_TTY=true
+if [[ "$IS_TTY" == true && -z "${NO_COLOR:-}" ]]; then
+  NC=$'\e[0m'; BOLD=$'\e[1m'; DIM=$'\e[2m'
+  RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; CYAN=$'\e[36m'
 else
-  TAG_INFO="[INFO]"; TAG_SUCCESS="[OK]"; TAG_WARN="[WARN]"; TAG_SKIP="[SKIP]"; TAG_PREVIEW="[PREVIEW]"
+  NC=""; BOLD=""; DIM=""; RED=""; GREEN=""; YELLOW=""; CYAN=""
 fi
+OK_MARK="✓"; FAIL_MARK="✗"
+[[ "${TERM:-}" == linux ]] && { OK_MARK="+"; FAIL_MARK="x"; }
 
-_error() { printf "${H_RED}%-10s${NC} %s\n" "[ERROR]" "$*" >&2; exit 1; }
+COLS=$(tput cols 2>/dev/null) || COLS=80
+[[ "$COLS" =~ ^[0-9]+$ ]] && (( COLS >= 40 )) || COLS=80
+(( COLS > 110 )) && COLS=110
+[[ "$IS_TTY" == true ]] || COLS=100000      # 输出到管道或文件时不截断，可用来查看完整清单
+SIZE_W=10     # 大小列宽
+LABEL_W=0     # 名称列宽，由 fit_labels 计算
 
-PREVIEW=false        # true in --dry-run: list only, delete nothing
-TOTAL_BYTES=0        # bytes of everything listed for deletion
-STEP_ITEMS=0; STEP_BYTES=0
-UID_NUM=$(id -u)
-CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
-CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
-DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+# 以下几个函数把结果写入 REPLY，避免每次输出都启动子进程
 
-# 1536 -> "1.5 KiB"; -1 -> "-" (unknown)
-fmt_bytes() {
-  local b=${1:-0}
-  if [[ "$b" -lt 0 ]]; then echo "-"; return; fi
-  if [[ "$b" -lt 1024 ]]; then echo "${b} B"; return; fi
-  numfmt --to=iec-i --format='%.1f' "$b" 2>/dev/null | sed -E 's/([KMGTPE]i)$/ \1B/'
+# 显示宽度：中日韩字符占 2 列 (UTF-8 中为 3 字节)
+width_of() {
+  local text=${1//[…—→·✓✗]/.} chars bytes
+  chars=${#text}
+  local LC_ALL=C
+  bytes=${#text}
+  REPLY=$(( chars + (bytes - chars) / 2 ))
 }
-# disk usage in bytes of the given existing paths (0 if none)
-dir_bytes() {
-  local -a ex=(); local p
-  for p in "$@"; do [[ -e "$p" ]] && ex+=("$p"); done
-  [[ ${#ex[@]} -eq 0 ]] && { echo 0; return; }
-  du -sc --block-size=1 "${ex[@]}" 2>/dev/null | tail -1 | cut -f1
-}
-sudo_dir_bytes() {
-  [[ $# -eq 0 ]] && { echo 0; return; }
-  local s; s=$(sudo du -sc --block-size=1 "$@" 2>/dev/null | tail -1 | cut -f1); echo "${s:-0}"
-}
-# bytes of files matched by: find_bytes DIR [find-tests...]
-find_bytes() { find "$@" -printf '%b\0' 2>/dev/null | awk 'BEGIN{RS="\0"; s=0} {s+=$0*512} END{print s+0}'; }
-# free space: sum of unique filesystems backing / and $HOME
-avail_bytes() {
-  local total=0 seen=" " src t a
-  for t in / "$HOME"; do
-    src=$(findmnt -n -o SOURCE --target "$t" 2>/dev/null | head -1 | cut -d'[' -f1)
-    [[ -z "$src" ]] && continue
-    [[ "$seen" == *" $src "* ]] && continue
-    seen="$seen$src "
-    a=$(df -B1 --output=avail "$t" 2>/dev/null | tail -1 | tr -d ' ')
-    total=$(( total + ${a:-0} ))
+
+# 截断到指定显示宽度，超出时以 … 结尾
+fit() {
+  local text=$1 max=$2 i w=0
+  width_of "$text"
+  if (( REPLY <= max )); then REPLY=$text; return; fi
+  if (( max < 8 )); then REPLY=""; return; fi
+  for (( i = 0; i < ${#text}; i++ )); do
+    if [[ "${text:i:1}" == [[:ascii:]] ]]; then w=$(( w + 1 )); else w=$(( w + 2 )); fi
+    (( w > max - 1 )) && break
   done
-  echo "$total"
+  REPLY="${text:0:i}…"
 }
 
-# Tags are padded by display width (CJK = 2 columns) to the widest tag of the language + 2,
-# so message text and item lines share the same column in both languages
-disp_width() { local t=$1 bytes; bytes=$(printf '%s' "$t" | wc -c); echo $(( ${#t} + (bytes - ${#t}) / 2 )); }   # UTF-8 CJK: 3 bytes, 2 columns
-TAG_COL=0
-for _t in "$TAG_INFO" "$TAG_SUCCESS" "$TAG_WARN" "$TAG_SKIP" "$TAG_PREVIEW"; do _w=$(disp_width "$_t"); [[ $_w -gt $TAG_COL ]] && TAG_COL=$_w; done
-TAG_COL=$(( TAG_COL + 2 ))
-pad_tag() { local t=$1; printf '%s%*s' "$t" $(( TAG_COL - $(disp_width "$t") )) ''; }
-printf -v INDENT '%*s' $(( TAG_COL + 1 )) ''
-_info()    { local fmt=$1; shift; printf "${H_BLUE}%s${NC} ${fmt}\n" "$(pad_tag "$TAG_INFO")" "$@"; }
-_success() { local fmt=$1; shift; printf "${H_GREEN}%s${NC} ${fmt}\n" "$(pad_tag "$TAG_SUCCESS")" "$@"; }
-_warn()    { local fmt=$1; shift; printf "${H_YELLOW}%s${NC} ${fmt}\n" "$(pad_tag "$TAG_WARN")" "$@"; }
-_skip()    { local fmt=$1; shift; printf "${DIM}%s${NC} ${fmt}\n" "$(pad_tag "$TAG_SKIP")" "$@"; }
-_preview() { local fmt=$1; shift; printf "${H_CYAN}%s${NC} ${fmt}\n" "$(pad_tag "$TAG_PREVIEW")" "$@"; }
+spaces() { if (( $1 > 0 )); then printf -v REPLY '%*s' "$1" ''; else REPLY=""; fi; }
 
-# step TITLE_FMT [args]    -> "[消息] 正在..." line
-step() { _info "$@"; STEP_ITEMS=0; STEP_BYTES=0; }
-# item BYTES TEXT          -> one deletion entry under the step (BYTES=-1 when unknown)
-MIN_ITEM_BYTES=$(( 1024 * 1024 ))
-item() {
-  local bytes=$1; shift
-  # negligible entries are still cleaned, just not listed
-  if [[ "$bytes" -ge 0 && "$bytes" -lt $MIN_ITEM_BYTES ]]; then return 0; fi
-  if [[ "$bytes" -ge 0 ]]; then printf "%s${DIM}-${NC} %s ${C_CYAN}(%s)${NC}\n" "$INDENT" "$*" "$(fmt_bytes "$bytes")"
-  else printf "%s${DIM}-${NC} %s\n" "$INDENT" "$*"; fi
-  STEP_ITEMS=$(( STEP_ITEMS + 1 ))
-  if [[ "$bytes" -gt 0 ]]; then STEP_BYTES=$(( STEP_BYTES + bytes )); TOTAL_BYTES=$(( TOTAL_BYTES + bytes )); fi
-}
-note() { printf "%s  ${DIM}%s${NC}\n" "$INDENT" "$*"; }
-# account BYTES           -> count an entry that printed its own lines (BYTES=-1 when unknown)
-account() {
-  STEP_ITEMS=$(( STEP_ITEMS + 1 ))
-  if [[ "$1" -gt 0 ]]; then STEP_BYTES=$(( STEP_BYTES + $1 )); TOTAL_BYTES=$(( TOTAL_BYTES + $1 )); fi
-  return 0
-}
-skip() { _skip "$@"; }
-# step_end -> "[成功] 已清理 X。" / "[成功] 完成。" / "[成功] 无需清理。"  ([预览] in dry-run)
-step_end() {
-  local say=_success; [[ "$PREVIEW" == true ]] && say=_preview
-  if [[ $STEP_ITEMS -eq 0 ]]; then $say "${MSG[NONE]}"
-  elif [[ $STEP_BYTES -gt 0 ]]; then
-    if [[ "$PREVIEW" == true ]]; then $say "${MSG[STEP_PREVIEW]}" "$(fmt_bytes "$STEP_BYTES")"; else $say "${MSG[STEP_DONE]}" "$(fmt_bytes "$STEP_BYTES")"; fi
-  else $say "${MSG[STEP_OK]}"; fi
+# 1536 -> "1.5 KiB"；负数表示大小未知
+fmt_bytes() {
+  local n=$1 i=0
+  local -a units=(B KiB MiB GiB TiB)
+  if (( n < 0 )); then REPLY="—"; return; fi
+  if (( n < 1024 )); then REPLY="$n B"; return; fi
+  n=$(( n * 10 ))
+  while (( n >= 10240 && i < 4 )); do n=$(( (n + 512) / 1024 )); i=$(( i + 1 )); done
+  REPLY="$(( n / 10 )).$(( n % 10 )) ${units[i]}"
 }
 
-run() { if [[ "$PREVIEW" == false ]]; then "$@"; fi; }
-rm_contents() { local d=$1; [[ -d "${d:?}" ]] && run find "$d" -mindepth 1 -xdev -delete 2>/dev/null || true; }
-join_words() { local IFS=' '; echo "$*"; }
-# a process counts as "this app" only when NAME is a whole path component / word of its cmdline
-app_running() {
-  local re; re=$(printf '%s' "$1" | sed 's/[][\\.*^$/+?(){}|]/\\&/g')
-  pgrep -fi -- "(^|/)${re}([ /]|\$)" 2>/dev/null | grep -v "^$$\$" | head -1 || true
+# 一行：标记  右对齐的大小  名称  说明
+print_row() {   # MARK BYTES LABEL NOTE
+  local mark=$1 bytes=$2 label=$3 note=$4 size color=$CYAN left right
+  fmt_bytes "$bytes"; size=$REPLY
+  (( bytes < 0 )) && color=$DIM
+  (( bytes >= 1024 * 1024 * 1024 )) && color=$BOLD$CYAN
+  width_of "$size"; spaces $(( SIZE_W - REPLY )); left=$REPLY
+  width_of "$label"; spaces $(( LABEL_W - REPLY )); right=$REPLY
+  width_of "$label"; (( REPLY < LABEL_W )) && REPLY=$LABEL_W
+  fit "$note" $(( COLS - SIZE_W - REPLY - 9 ))
+  if [[ -z "$REPLY" ]]; then right=""; else REPLY="  $DIM$REPLY$NC"; fi
+  printf '  %s %s%s%s%s  %s%s%s\n' "$mark" "$left" "$color" "$size" "$NC" "$label" "$right" "$REPLY"
 }
-journal_usage() { sudo journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+ ?[KMGT]?B?' | head -1 || true; }
-pkgs_installed_bytes() {  # sum of "Installed Size" for the given packages (-1 when unknown)
-  local s; s=$(LC_ALL=C pacman -Qi "$@" 2>/dev/null | awk -F': *' '/^Installed Size/ {print $2}' | sed 's/ //; s/iB$/i/; s/B$//' \
-    | numfmt --from=iec-i 2>/dev/null | awk '{s+=$1} END{print s+0}')
-  if [[ "${s:-0}" -gt 0 ]]; then echo "$s"; else echo -1; fi
-}
-# "name<TAB>bytes<TAB>description" per package, largest first (bytes = 0 when unknown)
-pkg_rows() {
-  LC_ALL=C pacman -Qi "$@" 2>/dev/null | awk '
-      function val(l) { return substr(l, index(l, ":") + 2) }
-      /^Name[[:space:]]*:/           { n = val($0); d = "" }
-      /^Description[[:space:]]*:/    { d = val($0) }
-      /^Installed Size[[:space:]]*:/ { printf "%s\t%s\t%s\n", n, val($0), d }' \
-    | while IFS=$'\t' read -r n sz d; do
-        printf '%s\t%s\t%s\n' "$n" \
-          "$(numfmt --from=iec-i "$(echo "$sz" | sed 's/ //; s/iB$/i/; s/B$//')" 2>/dev/null || echo 0)" "$d"
-      done | sort -t$'\t' -k2,2nr -k1,1
-}
-term_cols() { local c="${COLUMNS:-0}"; [[ "$c" -gt 0 ]] || c=$(tput cols 2>/dev/null || echo 100); echo "$c"; }
 
-# ------------------------------
-# 5. Package manager detection
-# ------------------------------
-if command -v paru >/dev/null 2>&1; then PKG_MNGR=paru
-elif command -v yay >/dev/null 2>&1; then PKG_MNGR=yay
-elif command -v pacman >/dev/null 2>&1; then PKG_MNGR=pacman
-else _error "${MSG[NO_HELPER]}"; fi
+note_line() { fit "$1" $(( COLS - 4 )); printf '  %s%s%s\n' "$DIM" "$REPLY" "$NC"; }
 
-mapfile -t PAC_CACHE_DIRS < <(pacman-conf CacheDir 2>/dev/null | sed 's:/*$::' | grep . || echo /var/cache/pacman/pkg)
+# 临时状态行，只在终端里显示，会被后面的输出覆盖
+status() {   # FORMAT TEXT
+  [[ "$IS_TTY" == true ]] || return 0
+  local line
+  # shellcheck disable=SC2059
+  printf -v line "$1" "$2"
+  fit "$line" $(( COLS - 4 ))
+  printf '\r\e[K  %s%s%s' "$DIM" "$REPLY" "$NC"
+}
+clear_status() { [[ "$IS_TTY" == true ]] && printf '\r\e[K'; return 0; }
+
+# ask <Y|N> <问题> [颜色]：返回 0 表示"是"。读不到输入 (EOF) 视为"否"
+ask() {
+  local default=$1 text=$2 color=${3:-$YELLOW} hint="[y/N]" answer
+  [[ "$default" == Y ]] && hint="[Y/n]"
+  printf '  %s%s%s %s ' "$BOLD$color" "$text" "$NC" "$hint"
+  if ! read -r answer; then printf '\n'; return 1; fi
+  [[ -t 0 ]] || printf '\n'       # 终端会回显回车，管道不会
+  [[ "${answer:-$default}" =~ ^[Yy] ]]
+}
+
+join() {   # 用分隔符连接参数，写入 REPLY
+  local sep=$1 item; shift
+  REPLY=""
+  for item in "$@"; do REPLY+="${REPLY:+$sep}$item"; done
+}
+
+die() { clear_status; printf '  %s%s%s\n' "$RED" "$1" "$NC" >&2; exit 1; }
+
+# shellcheck disable=SC2059
+msg() { local key=$1; shift; printf -v REPLY "${MSG[$key]}" "$@"; }
+
+# ======================================================================
+# 3. 清理项
+# ======================================================================
+# 扫描阶段用 add_row 登记，确认之后由 run_row 执行。
+# 每项：分组、字节数 (-1 = 未知)、名称、说明、执行函数及其参数 (存于 R_ARGS_<编号>)
+declare -a R_GROUP=() R_BYTES=() R_LABEL=() R_NOTE=() R_FN=()
+declare -a NOTHING=()     # 扫描过、但没有可清理内容的项目
+declare -a RUNNING=()     # 正在运行而跳过的应用
+GROUP=""
+NEXT_ID=0
+SIZE_JOBS=()
+
+add_row() {   # BYTES LABEL NOTE FUNCTION [ARGS...]
+  local id=$NEXT_ID
+  NEXT_ID=$(( NEXT_ID + 1 ))
+  R_GROUP[id]=$GROUP; R_BYTES[id]=$1; R_LABEL[id]=$2; R_NOTE[id]=$3; R_FN[id]=$4
+  shift 4
+  declare -ga "R_ARGS_$id=()"
+  local -n target="R_ARGS_$id"
+  # shellcheck disable=SC2034  # 通过 nameref 写入 R_ARGS_<编号>
+  target=("$@")
+}
+nothing() { NOTHING+=("$1"); }
+
+# 给定路径占用的字节数。有读不了的子目录时 du 会返回非零，但合计仍然可用
+bytes_of() {   # [--sudo] PATH...
+  local -a cmd=(du) paths=()
+  local p
+  if [[ "${1:-}" == --sudo ]]; then
+    shift; cmd=(sudo du); paths=("$@")
+  else
+    for p in "$@"; do [[ -e "$p" ]] && paths+=("$p"); done
+  fi
+  if (( ${#paths[@]} == 0 )); then echo 0; return; fi
+  "${cmd[@]}" -sc --block-size=1 -- "${paths[@]}" 2>/dev/null | awk 'END { printf "%d\n", $1 }'
+}
+
+# 大目录 (如 cargo) 要统计十几秒，放到后台并行：
+# size_later 统计的是下一个 add_row 登记的项目，collect_sizes 等待全部完成并填入，去掉空项目
+size_later() { bytes_of "$@" >"$TMP/size.$NEXT_ID" & SIZE_JOBS+=($!); }
+collect_sizes() {
+  local f id
+  (( ${#SIZE_JOBS[@]} > 0 )) && wait "${SIZE_JOBS[@]}"
+  for f in "$TMP"/size.*; do
+    id=${f##*.}
+    R_BYTES[id]=$(<"$f")
+    (( R_BYTES[id] > 65536 )) || unset "R_FN[id]"
+  done
+}
+
+# 统计 find 匹配到的文件，输出 "数量 字节数"
+count_files() { find "$@" -printf '%b\n' 2>/dev/null | awk '{ s += $1 * 512 } END { printf "%d %d\n", NR, s }'; }
+
+# --- 执行函数：成功返回 0；实际释放的大小与扫描结果不同时写入 FREED ---
+FREED=""
+ROW_ID=0
+
+# 部分失败时，用"扫描时的大小 - 剩余大小"作为实际释放量
+partial() {
+  FREED=$(( R_BYTES[ROW_ID] - $(bytes_of "$@") ))
+  (( FREED < 0 )) && FREED=0
+  echo "${MSG[PARTIAL]}" >&2
+  return 1
+}
+
+empty_dirs() {
+  local d failed=0
+  for d in "$@"; do
+    [[ -d "${d:?}" ]] || continue
+    find "$d" -mindepth 1 -xdev -delete 2>/dev/null && continue
+    chmod -R u+rwX -- "$d" 2>/dev/null       # 只读或不可读的目录 (如 Go 模块缓存) 要先加上权限
+    find "$d" -mindepth 1 -xdev -delete 2>/dev/null || failed=1
+  done
+  (( failed == 0 )) || partial "$@"
+}
+
+remove_paths() {
+  local p failed=0
+  for p in "$@"; do
+    rm -rf -- "${p:?}" 2>/dev/null && continue
+    chmod -R u+rwX -- "$p" 2>/dev/null
+    rm -rf -- "$p" 2>/dev/null || failed=1
+  done
+  (( failed == 0 )) || partial "$@"
+}
+
+run_all() {   # 依次执行多条命令 (每个参数一条，不含需要引号的内容)，任意一条失败即失败
+  local line rc=0
+  local -a cmd
+  for line in "$@"; do read -r -a cmd <<< "$line"; "${cmd[@]}" || rc=1; done
+  return "$rc"
+}
+
+# ----------------------------------------------------------------------
+# 软件包
+# ----------------------------------------------------------------------
+PKG_TARGETS=()         # 传给 pacman -Rns 的软件包
+PKG_FULL=()            # pacman 实际会移除的全部软件包
+PKG_BYTES=0
+PKG_ERROR=""
+declare -A P_BYTES=() P_DESC=()
+PKG_ORPHANS=(); PKG_OPT=(); PKG_DEBUG=(); PKG_DEPS=()
+
+scan_packages() {
+  status "${MSG[SCANNING]}" "${MSG[G_PKG]}"
+  local name bytes desc
+  local -A seen=()
+
+  mapfile -t PKG_ORPHANS < <(pacman -Qtdq 2>/dev/null)
+  if is_all; then
+    mapfile -t PKG_OPT < <(comm -13 <(pacman -Qtdq 2>/dev/null | sort) <(pacman -Qttdq 2>/dev/null | sort))
+  fi
+  # 调试包按 pkgbase 命名：同名软件包或同一 pkgbase 的任一软件包仍在，就不算无主
+  mapfile -t PKG_DEBUG < <(
+    awk '
+      /^%NAME%$/ { getline name; next }
+      /^%BASE%$/ { getline base; if (name ~ /-debug$/) debug[name] = 1; else { owner[base] = 1; owner[name] = 1 } }
+      END { for (d in debug) { b = d; sub(/-debug$/, "", b); if (!(b in owner)) print d } }
+    ' "$DB_PATH"/local/*/desc 2>/dev/null | sort)
+
+  for name in "${PKG_ORPHANS[@]}" "${PKG_OPT[@]}" "${PKG_DEBUG[@]}"; do
+    [[ -n "${seen[$name]:-}" ]] && continue
+    seen[$name]=1; PKG_TARGETS+=("$name")
+  done
+  (( ${#PKG_TARGETS[@]} > 0 )) || { nothing "${MSG[PKG_HEAD]}"; return; }
+
+  # -Rns 会连带卸载不再需要的依赖，用 --print 取得真实清单
+  if ! mapfile -t PKG_FULL < <(pacman -Rs --print --print-format '%n' "${PKG_TARGETS[@]}" 2>"$TMP/err") ||
+    (( ${#PKG_FULL[@]} == 0 )); then
+    PKG_ERROR=$(grep -v '^[[:space:]]*$' "$TMP/err" | tail -1)
+    return
+  fi
+  for name in "${PKG_FULL[@]}"; do [[ -n "${seen[$name]:-}" ]] || PKG_DEPS+=("$name"); done
+
+  while IFS=$'\t' read -r name bytes desc; do
+    P_BYTES[$name]=$bytes; P_DESC[$name]=$desc
+    PKG_BYTES=$(( PKG_BYTES + bytes ))
+  done < <(LC_ALL=C pacman -Qi "${PKG_FULL[@]}" 2>/dev/null | awk '
+    function value() { return substr($0, index($0, ":") + 2) }
+    BEGIN { unit["B"] = 1; unit["KiB"] = 1024; unit["MiB"] = 1024 ^ 2; unit["GiB"] = 1024 ^ 3 }
+    /^Name[[:space:]]*:/           { name = value() }
+    /^Description[[:space:]]*:/    { desc = value() }
+    /^Installed Size[[:space:]]*:/ { split(value(), s, " "); printf "%s\t%d\t%s\n", name, s[1] * unit[s[2]], desc }')
+}
+
+remove_packages() { sudo pacman -Rns --noconfirm "$@"; }
+
+print_package_group() {   # 小标题 软件包...
+  local title=$1 name; shift
+  (( $# > 0 )) || return 0
+  printf '  %s%s%s\n' "$DIM" "$title" "$NC"
+  while IFS=$'\t' read -r _ name; do
+    print_row " " "${P_BYTES[$name]:--1}" "$name" "${P_DESC[$name]:-}"
+  done < <(for name in "$@"; do printf '%s\t%s\n' "${P_BYTES[$name]:-0}" "$name"; done | sort -t$'\t' -k1,1nr -k2,2)
+}
+
+print_packages() {
+  local LABEL_W=0 name
+  for name in "${PKG_FULL[@]}"; do (( ${#name} > LABEL_W )) && LABEL_W=${#name}; done
+  (( LABEL_W > 28 )) && LABEL_W=28
+  fmt_bytes "$PKG_BYTES"; msg PKG_COUNT "${#PKG_FULL[@]}" "$REPLY"
+  printf '\n  %s%s%s  %s%s%s\n' "$BOLD" "${MSG[PKG_HEAD]}" "$NC" "$DIM" "$REPLY" "$NC"
+  print_package_group "${MSG[PKG_ORPHAN]}" "${PKG_ORPHANS[@]}"
+  print_package_group "${MSG[PKG_OPT]}" "${PKG_OPT[@]}"
+  print_package_group "${MSG[PKG_DEBUG]}" "${PKG_DEBUG[@]}"
+  print_package_group "${MSG[PKG_DEPS]}" "${PKG_DEPS[@]}"
+}
+
+scan_package_cache() {
+  status "${MSG[SCANNING]}" "${MSG[L_PKGCACHE]}"
+  local count bytes methods
+  if is_all; then
+    read -r count bytes < <(count_files "${PAC_CACHE_DIRS[@]}" -maxdepth 1 -type f -name '*.pkg.tar*' ! -name '*.sig')
+    bytes=$(bytes_of --sudo "${PAC_CACHE_DIRS[@]}")
+    (( count > 0 )) || { nothing "${MSG[L_PKGCACHE]}"; return; }
+    msg N_PKGCACHE_ALL "$count"
+  else
+    # 与 pacman -Sc 相同的规则：保留已安装的版本，CleanMethod 含 KeepCurrent 时也保留仓库中的当前版本
+    methods=" $(pacman-conf CleanMethod 2>/dev/null | xargs) "
+    read -r count bytes < <(
+      {
+        [[ "$methods" == *" KeepInstalled "* || "$methods" != *" KeepCurrent "* ]] && pacman -Q
+        [[ "$methods" == *" KeepCurrent "* ]] && pacman -Sl | cut -d' ' -f2,3
+      } | awk '
+        FILENAME == "-" { keep[$1 "-" $2] = 1; next }
+        {
+          file = $1; is_sig = sub(/\.sig$/, "", file)
+          sub(/-[^-]+\.pkg\.tar.*$/, "", file)
+          if (!(file in keep)) { bytes += $2 * 512; if (!is_sig) count++ }
+        }
+        END { printf "%d %d\n", count, bytes }
+      ' - <(find "${PAC_CACHE_DIRS[@]}" -maxdepth 1 -type f -name '*.pkg.tar*' -printf '%f %b\n' 2>/dev/null))
+    (( count > 0 )) || { nothing "${MSG[L_PKGCACHE]}"; return; }
+    msg N_PKGCACHE "$count"
+  fi
+  add_row "$bytes" "${MSG[L_PKGCACHE]}" "$REPLY" clean_package_cache
+}
+
+clean_package_cache() {
+  local before rc=0
+  before=$(bytes_of --sudo "${PAC_CACHE_DIRS[@]}")
+  if is_all; then
+    # -Scc 的"删除全部文件"默认为否，--noconfirm 会直接跳过，所以要回答 y
+    sudo pacman -Scc < <(yes 2>/dev/null) || rc=1
+  else
+    sudo pacman -Sc --noconfirm || rc=1
+  fi
+  # 中断的下载留下的临时目录；pacman 正在运行时不碰
+  if [[ ! -e "$DB_PATH/db.lck" ]]; then
+    sudo find "${PAC_CACHE_DIRS[@]}" -mindepth 1 -maxdepth 1 -type d -name 'download-*' -exec rm -rf -- {} + || rc=1
+  fi
+  FREED=$(( before - $(bytes_of --sudo "${PAC_CACHE_DIRS[@]}") ))
+  return "$rc"
+}
 
 paru_clone_dir() {
   local f v
   for f in "$CONFIG_HOME/paru/paru.conf" /etc/paru.conf; do
     [[ -f "$f" ]] || continue
-    v=$(grep -E '^\s*CloneDir\s*=' "$f" 2>/dev/null | tail -1 | cut -d= -f2- | xargs || true)
+    v=$(grep -E '^\s*CloneDir\s*=' "$f" 2>/dev/null | tail -1 | cut -d= -f2- | xargs)
     [[ -n "$v" ]] && { echo "${v/#\~/$HOME}"; return; }
   done
   echo "$CACHE_HOME/paru/clone"
 }
 yay_build_dir() {
-  local v; v=$(yay -Pg 2>/dev/null | grep -oP '"buildDir":\s*"\K[^"]+' || true)
+  local v; v=$(yay -Pg 2>/dev/null | grep -oP '"buildDir":\s*"\K[^"]+')
   echo "${v:-$CACHE_HOME/yay}"
 }
-# a clone dir counts as installed when any pkgname from its .SRCINFO (or its dir name) is installed
-pkgbase_installed() {
-  local d=$1 name=$2 p
-  pacman -Qq "$name" >/dev/null 2>&1 && return 0
-  if [[ -f "$d/.SRCINFO" ]]; then
-    while IFS= read -r p; do pacman -Qq "$p" >/dev/null 2>&1 && return 0; done < <(grep -E '^\s*pkgname\s*=' "$d/.SRCINFO" | cut -d= -f2 | xargs -n1 2>/dev/null)
-  fi
-  return 1
-}
 
-# ======================================================================
-# 6. Steps  (each step lists what it removes; deletion is skipped in PREVIEW)
-# ======================================================================
+scan_aur() {
+  local -a roots=() removed=() names=() junk=()
+  local root d name pkg installed count=0 found
+  local -A INSTALLED=()
+  command -v paru >/dev/null 2>&1 && roots+=("$(paru_clone_dir)")
+  command -v yay >/dev/null 2>&1 && roots+=("$(yay_build_dir)")
+  (( ${#roots[@]} > 0 )) || return
+  status "${MSG[SCANNING]}" "${MSG[L_AUR]}"
 
-# one group of packages: header line + one line per package (name, size, description)
-orphan_group() {
-  local label=$1; shift
-  local -a rows=(); local -A listed=(); local row n sz d w=0 desc_col cols
-  mapfile -t rows < <(pkg_rows "$@")
-  printf "%s${DIM}-${NC} ${MSG[ORPHAN_GRP_HEAD]}\n" "$INDENT" "$label" "$#" "$(fmt_bytes "$(pkgs_installed_bytes "$@")")"
-  for n in "$@"; do [[ ${#n} -gt $w ]] && w=${#n}; done
-  [[ $w -gt 32 ]] && w=32
-  cols=$(term_cols); desc_col=$(( cols - ${#INDENT} - 4 - w - 12 ))
-  for row in "${rows[@]}"; do
-    IFS=$'\t' read -r n sz d <<< "$row"
-    listed[$n]=1
-    [[ $desc_col -lt 12 ]] && d=""
-    [[ -n "$d" && ${#d} -gt $desc_col ]] && d="${d:0:$(( desc_col - 1 ))}…"
-    printf "%s    %-*s ${C_CYAN}%9s${NC}  ${DIM}%s${NC}\n" "$INDENT" "$w" "$n" "$(fmt_bytes "$sz")" "$d"
-  done
-  for n in "$@"; do   # no pacman -Qi entry (should not happen): at least show the name
-    [[ -n "${listed[$n]:-}" ]] || printf "%s    %-*s ${C_CYAN}%9s${NC}\n" "$INDENT" "$w" "$n" "-"
-  done
-}
-
-step_orphans() {
-  step "${MSG[T_ORPHAN]}"
-  local -a targets=() arr=() labels=() groups=()
-  local orphans opt_orphans debugs base dbg total out reply i
-
-  orphans=$(pacman -Qtdq 2>/dev/null || true)
-  if [[ -n "$orphans" ]]; then
-    mapfile -t arr <<< "$orphans"; targets+=("${arr[@]}")
-    labels+=("${MSG[ORPHAN_GRP]}"); groups+=("$(join_words "${arr[@]}")")
-  fi
   if is_all; then
-    opt_orphans=$(comm -13 <(pacman -Qtdq 2>/dev/null | sort) <(pacman -Qttdq 2>/dev/null | sort) || true)
-    if [[ -n "$opt_orphans" ]]; then
-      mapfile -t arr <<< "$opt_orphans"; targets+=("${arr[@]}")
-      labels+=("${MSG[ORPHAN_GRP_OPT]}"); groups+=("$(join_words "${arr[@]}")")
-    fi
-  fi
-  debugs=""
-  while IFS= read -r dbg; do
-    base="${dbg%-debug}"; [[ -z "$base" ]] && continue
-    pacman -Qi "$base" >/dev/null 2>&1 || debugs="${debugs:+$debugs }$dbg"
-  done < <(pacman -Qq 2>/dev/null | grep -- '-debug$' || true)
-  if [[ -n "$debugs" ]]; then
-    read -r -a arr <<< "$debugs"; targets+=("${arr[@]}")
-    labels+=("${MSG[ORPHAN_GRP_DEBUG]}"); groups+=("$debugs")
-  fi
-
-  [[ ${#targets[@]} -eq 0 ]] && { step_end; return 0; }
-
-  # removing packages is not a cache cleanup: always show the full list, then ask
-  total=$(pkgs_installed_bytes "${targets[@]}")
-  printf "%s${MSG[ORPHAN_SUMMARY]}\n" "$INDENT" "${#targets[@]}" "$(fmt_bytes "$total")"
-  for i in "${!groups[@]}"; do
-    read -r -a arr <<< "${groups[$i]}"
-    orphan_group "${labels[$i]}" "${arr[@]}"
-  done
-
-  if [[ "$PREVIEW" == false && "$SKIP_CONFIRM" == false ]]; then
-    printf "%s${H_YELLOW}%s${NC} " "$INDENT" "${MSG[ORPHAN_ASK]}"
-    read -r reply || reply=""          # no tty / EOF -> keep the packages
-    [[ -t 0 ]] || printf "\n"           # a tty echoes the Enter key, a pipe does not
-    case "$reply" in [yY] | [yY][eE][sS]) ;; *) _skip "${MSG[ORPHAN_SKIPPED]}"; return 0 ;; esac
-  fi
-  if [[ "$PREVIEW" == false ]]; then
-    if ! out=$(sudo pacman -Rns --noconfirm "${targets[@]}" 2>&1); then
-      _warn "${MSG[ORPHAN_FAIL]}" "$(printf '%s' "$out" | grep -v '^$' | tail -1)"
-      return 0
-    fi
-  fi
-  account "$total"
-  step_end
-}
-
-step_pacman_cache() {
-  step "${MSG[T_CACHE]}" "$(join_words "${PAC_CACHE_DIRS[@]}")"
-  if is_all; then
-    local n; n=$(find "${PAC_CACHE_DIRS[@]}" -maxdepth 1 -type f 2>/dev/null | wc -l)
-    item "$(sudo_dir_bytes "${PAC_CACHE_DIRS[@]}")" "$(printf "${MSG[CACHE_ALL_ITEM]}" "$n")"
-    # -Scc's "remove ALL files" prompt defaults to no; --noconfirm would silently skip it, so answer yes
-    if [[ "$PREVIEW" == false ]]; then yes | sudo pacman -Scc >/dev/null 2>&1 || true; fi
-  else
-    local d saved=0 s
-    if command -v paccache >/dev/null 2>&1; then
-      for d in "${PAC_CACHE_DIRS[@]}"; do
-        for s in "$(paccache -d -k1 -c "$d" 2>/dev/null | grep -oP 'disk space saved: \K[^)]+' || true)" \
-                 "$(paccache -d -u -k0 -c "$d" 2>/dev/null | grep -oP 'disk space saved: \K[^)]+' || true)"; do
-          [[ -n "$s" ]] && saved=$(( saved + $(numfmt --from=iec-i "$(echo "$s" | sed 's/ //; s/iB$/i/; s/B$//')" 2>/dev/null || echo 0) ))
-        done
-      done
-    else
-      saved=-1
-    fi
-    if [[ "$saved" -ne 0 ]]; then item "$saved" "${MSG[CACHE_ITEM]}"; fi
-    run sudo pacman -Sc --noconfirm >/dev/null 2>&1 || true
-    for d in "${PAC_CACHE_DIRS[@]}"; do run sudo find "$d" -maxdepth 1 -type d -name 'download-*' -exec rm -rf {} + 2>/dev/null || true; done
-  fi
-  step_end
-}
-
-step_aur_cache() {
-  local -a clone_dirs=()
-  command -v paru >/dev/null 2>&1 && clone_dirs+=("$(paru_clone_dir)")
-  command -v yay  >/dev/null 2>&1 && clone_dirs+=("$(yay_build_dir)")
-  [[ ${#clone_dirs[@]} -eq 0 ]] && return 0
-  local root
-  if is_all; then
-    step "${MSG[T_AUR_ALL]}"
-    for root in "${clone_dirs[@]}"; do
-      [[ -d "$root" ]] || continue
-      local n; n=$(find "$root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
-      [[ $n -eq 0 ]] && continue
-      item "$(dir_bytes "$root")" "$(printf "${MSG[AUR_ALL_ITEM]}" "$n" "${root/#$HOME/\~}")"
-      rm_contents "$root"
+    for root in "${roots[@]}"; do
+      [[ -d "$root" ]] && count=$(( count + $(find "$root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l) ))
     done
-    if [[ "$PREVIEW" == false ]]; then
-      command -v paru >/dev/null 2>&1 && { paru -Scc --aur --noconfirm >/dev/null 2>&1 || true; }
-      command -v yay  >/dev/null 2>&1 && { yay  -Scc --aur --noconfirm >/dev/null 2>&1 || true; }
-    fi
-    step_end; return 0
+    (( count > 0 )) || { nothing "${MSG[L_AUR]}"; return; }
+    msg N_AUR_ALL "$count"
+    add_row "$(bytes_of "${roots[@]}")" "${MSG[L_AUR]}" "$REPLY" empty_dirs "${roots[@]}"
+    return
   fi
 
-  step "${MSG[T_AUR]}"
-  for root in "${clone_dirs[@]}"; do
-    [[ -d "$root" ]] || continue
-    local -a uninstalled=() junk=()
-    local d name j
+  while IFS= read -r pkg; do INSTALLED[$pkg]=1; done < <(pacman -Qq)
+  for root in "${roots[@]}"; do
     for d in "$root"/*/; do
-      [[ -d "$d" ]] || continue
-      d="${d%/}"; name=$(basename "$d")
-      [[ -f "$d/PKGBUILD" || -f "$d/.SRCINFO" ]] || continue     # only touch real clone dirs
-      if pkgbase_installed "$d" "$name"; then
-        while IFS= read -r -d '' j; do junk+=("$j"); done < <(find "$d" -mindepth 1 -maxdepth 1 \( -type d \( -name src -o -name pkg \) -o -type f \( -name '*.pkg.tar*' -o -name '*.log' \) \) -print0 2>/dev/null)
-      else
-        uninstalled+=("$d")
+      d=${d%/}; name=${d##*/}
+      [[ -f "$d/PKGBUILD" || -f "$d/.SRCINFO" ]] || continue       # 只处理真正的克隆目录
+      # 目录名或 .SRCINFO 中任一 pkgname 已安装，就算已安装
+      installed=${INSTALLED[$name]:-}
+      if [[ -z "$installed" && -f "$d/.SRCINFO" ]]; then
+        while IFS= read -r pkg; do
+          [[ -n "$pkg" && -n "${INSTALLED[$pkg]:-}" ]] && { installed=1; break; }
+        done < <(sed -nE 's/^\s*pkgname\s*=\s*(\S+).*/\1/p' "$d/.SRCINFO")
       fi
+      if [[ -z "$installed" ]]; then
+        removed+=("$d"); names+=("$name")
+        continue
+      fi
+      found=0
+      while IFS= read -r -d '' pkg; do junk+=("$pkg"); found=1; done < <(
+        find "$d" -mindepth 1 -maxdepth 1 \( -type d \( -name src -o -name pkg \) -o -type f \( -name '*.pkg.tar*' -o -name '*.log' \) \) -print0 2>/dev/null)
+      count=$(( count + found ))
     done
-    if [[ ${#uninstalled[@]} -gt 0 ]]; then
-      item "$(dir_bytes "${uninstalled[@]}")" "$(printf "${MSG[AUR_UNINSTALLED]}" "$(basename -a "${uninstalled[@]}" | xargs)")"
-      for d in "${uninstalled[@]}"; do run rm -rf -- "${d:?}"; done
-    fi
-    if [[ ${#junk[@]} -gt 0 ]]; then
-      local -A seen=(); local cnt=0
-      for d in "${junk[@]}"; do name=$(basename "$(dirname "$d")"); [[ -z "${seen[$name]:-}" ]] && { seen[$name]=1; cnt=$((cnt+1)); }; done
-      item "$(dir_bytes "${junk[@]}")" "$(printf "${MSG[AUR_BUILD]}" "$cnt")"
-      for d in "${junk[@]}"; do run rm -rf -- "${d:?}"; done
-    fi
   done
-  step_end
+  if (( ${#removed[@]} > 0 )); then
+    join "$SEP" "${names[@]}"; msg N_AUR "${#names[@]}" "$REPLY"
+    add_row "$(bytes_of "${removed[@]}")" "${MSG[L_AUR]}" "$REPLY" remove_paths "${removed[@]}"
+  fi
+  if (( ${#junk[@]} > 0 )); then
+    msg N_AUR_BUILD "$count"
+    add_row "$(bytes_of "${junk[@]}")" "${MSG[L_AUR_BUILD]}" "$REPLY" remove_paths "${junk[@]}"
+  fi
+  (( ${#removed[@]} + ${#junk[@]} > 0 )) || nothing "${MSG[L_AUR]}"
 }
 
-step_journal() {
-  step "${MSG[T_LOG]}"
-  local before after; before=$(journal_usage)
-  item -1 "$(printf "${MSG[LOG_ITEM]}" "$JOURNAL_KEEP_TIME" "$JOURNAL_KEEP_SIZE" "${before:-?}")"
-  if [[ "$PREVIEW" == false ]]; then
-    sudo journalctl --rotate >/dev/null 2>&1 || true
-    sudo journalctl --vacuum-time="$JOURNAL_KEEP_TIME" --vacuum-size="$JOURNAL_KEEP_SIZE" >/dev/null 2>&1 || true
-    after=$(journal_usage)
-    note "$(printf "${MSG[LOG_RESULT]}" "${before:-?}" "${after:-?}")"
-  fi
-  step_end
+# ----------------------------------------------------------------------
+# 系统
+# ----------------------------------------------------------------------
+JOURNAL_DIRS=(/var/log/journal /run/log/journal)
+
+scan_journal() {
+  status "${MSG[SCANNING]}" "${MSG[L_JOURNAL]}"
+  local total bytes
+  # 预计释放：超过保留天数的部分，或超过总大小上限的部分，取较大者
+  read -r total bytes < <(sudo find "${JOURNAL_DIRS[@]}" -type f -name '*.journal*' -printf '%T@ %b\n' 2>/dev/null |
+    awk -v now="$EPOCHSECONDS" -v keep=$(( JOURNAL_DAYS * 86400 )) -v max=$(( JOURNAL_MAX_MIB * 1024 * 1024 )) '
+      { total += $2 * 512; if (now - $1 > keep) old += $2 * 512 }
+      END { over = total - max; printf "%d %d\n", total, (old > over ? old : over) }')
+  (( bytes > 0 )) || { nothing "${MSG[L_JOURNAL]}"; return; }
+  fmt_bytes "$total"; msg N_JOURNAL "$REPLY" "$JOURNAL_DAYS" "$JOURNAL_MAX_MIB"
+  add_row "$bytes" "${MSG[L_JOURNAL]}" "$REPLY" clean_journal "$total"
+}
+clean_journal() {
+  local rc=0
+  sudo journalctl --rotate || rc=1
+  sudo journalctl --vacuum-time="${JOURNAL_DAYS}d" --vacuum-size="${JOURNAL_MAX_MIB}M" 2>"$TMP/vacuum" || { cat "$TMP/vacuum" >&2; rc=1; }
+  FREED=$(( $1 - $(sudo find "${JOURNAL_DIRS[@]}" -type f -name '*.journal*' -printf '%b\n' 2>/dev/null | awk '{ s += $1 * 512 } END { printf "%d", s }') ))
+  return "$rc"
 }
 
-step_coredump() {
-  local d=/var/lib/systemd/coredump
-  [[ -d "$d" ]] || return 0
-  step "${MSG[T_CORE]}"
-  local n; n=$(sudo find "$d" -maxdepth 1 -type f -name 'core.*' 2>/dev/null | wc -l)
-  if [[ $n -gt 0 ]]; then
-    item "$(sudo_dir_bytes "$d")" "$(printf "${MSG[CORE_ITEM]}" "$n")"
-    run sudo find "$d" -maxdepth 1 -type f -name 'core.*' -delete 2>/dev/null || true
-  fi
-  step_end
+scan_coredumps() {
+  local dir=/var/lib/systemd/coredump count bytes
+  [[ -d "$dir" ]] || return
+  status "${MSG[SCANNING]}" "${MSG[L_CORE]}"
+  read -r count bytes < <(sudo find "$dir" -maxdepth 1 -type f -name 'core.*' -printf '%b\n' 2>/dev/null | awk '{ s += $1 * 512 } END { printf "%d %d\n", NR, s }')
+  (( count > 0 )) || { nothing "${MSG[L_CORE]}"; return; }
+  msg N_CORE "$count"
+  add_row "$bytes" "${MSG[L_CORE]}" "$REPLY" sudo find "$dir" -maxdepth 1 -type f -name 'core.*' -delete
 }
 
-step_trash_thumbs() {
-  step "${MSG[T_TRASH]}"
-  local -a trash=()
-  [[ -d "$DATA_HOME/Trash" ]] && trash+=("$DATA_HOME/Trash")
-  local m
-  while IFS= read -r m; do
-    [[ "$m" == /run/media/* || "$m" == /media/* || "$m" == /mnt/* ]] || continue
-    [[ -d "$m/.Trash-$UID_NUM" ]] && trash+=("$m/.Trash-$UID_NUM")
-  done < <(findmnt -rn -o TARGET 2>/dev/null || true)
-  local t bytes
-  for t in "${trash[@]}"; do
-    bytes=$(dir_bytes "$t")
-    [[ "$bytes" -gt 4096 ]] || continue          # empty trash dirs only hold files/ and info/
-    item "$bytes" "$(printf "${MSG[TRASH_ITEM]}" "${t/#$HOME/\~}")"
-    rm_contents "$t"
-  done
+scan_flatpak() {
+  command -v flatpak >/dev/null 2>&1 || return
+  status "${MSG[SCANNING]}" "Flatpak"
+  local -a unused=() orphan=() caches=() names=()
+  local d id bytes installed before=${#R_FN[@]}
 
-  local thumb="$CACHE_HOME/thumbnails"
-  if [[ -d "$thumb" ]]; then
-    local -a cond=(-type f); is_all || cond+=(-mtime "+$THUMB_DAYS")
-    local n; n=$(find "$thumb" -xdev "${cond[@]}" 2>/dev/null | wc -l)
-    if [[ $n -gt 0 ]]; then
-      if is_all; then item "$(find_bytes "$thumb" -xdev "${cond[@]}")" "$(printf "${MSG[THUMB_ALL_ITEM]}" "$n")"
-      else item "$(find_bytes "$thumb" -xdev "${cond[@]}")" "$(printf "${MSG[THUMB_ITEM]}" "$n" "$THUMB_DAYS")"; fi
-      run find "$thumb" -xdev "${cond[@]}" -delete 2>/dev/null || true
-    fi
+  # 对确认提示回答 n，只取它列出的清单，形如 " 1.<TAB>   <TAB>org.example.Runtime<TAB>分支<TAB>r"
+  mapfile -t unused < <(printf 'n\n' | flatpak uninstall --unused 2>/dev/null | awk -F'\t' '/^ *[0-9]+\.\t/ { print $3 "\t" $4 }')
+  if (( ${#unused[@]} > 0 )); then
+    # 同一运行时常有多个分支，其中一些仍在使用，所以按"名称 + 分支"匹配
+    bytes=$(awk -F'\t' '
+      BEGIN { unit["bytes"] = 1; unit["kB"] = 1e3; unit["MB"] = 1e6; unit["GB"] = 1e9 }
+      FILENAME == "-" { want[$1, $2] = 1; next }
+      ($1, $2) in want { split($3, size, " "); sum += size[1] * unit[size[2]] }
+      END { if (sum > 0) printf "%d", sum; else print -1 }
+    ' - <(flatpak list --runtime --columns=application,branch,size 2>/dev/null | sed 's/\xc2\xa0/ /g') < <(printf '%s\n' "${unused[@]}"))
+    mapfile -t names < <(printf '%s\n' "${unused[@]%%$'\t'*}" | sort -u)
+    join "$SEP" "${names[@]}"; msg N_FLATPAK "${#unused[@]}" "$REPLY"
+    names=()
+    add_row "$bytes" "${MSG[L_FLATPAK]}" "$REPLY" flatpak uninstall --unused -y --noninteractive
   fi
-  step_end
-}
 
-step_flatpak() {
-  command -v flatpak >/dev/null 2>&1 || return 0
-  step "${MSG[T_FLATPAK]}"
-  local unused
-  unused=$(printf 'n\n' | flatpak uninstall --unused 2>/dev/null | grep -oE '\[-\]\s+\S+' | awk '{print $2}' | xargs || true)
-  if [[ -n "$unused" ]]; then
-    item -1 "$(printf "${MSG[FLATPAK_ITEM]}" "$unused")"
-    run flatpak uninstall --unused -y >/dev/null 2>&1 || true
-  fi
   if is_all && [[ -d "$HOME/.var/app" ]]; then
-    local installed; installed=$(flatpak list --app --columns=application 2>/dev/null || true)
-    local -a orphan=() caches=()
-    local d id
+    installed=$(flatpak list --app --columns=application 2>/dev/null) || installed=""
     for d in "$HOME"/.var/app/*/; do
-      [[ -d "$d" ]] || continue; d="${d%/}"; id=$(basename "$d")
-      if grep -qxF "$id" <<< "$installed"; then
+      [[ -d "$d" ]] || continue
+      d=${d%/}; id=${d##*/}
+      if grep -qxF -- "$id" <<< "$installed"; then
         [[ -d "$d/cache" ]] && caches+=("$d/cache")
-      else
-        orphan+=("$d")
+      elif [[ -n "$installed" ]]; then
+        orphan+=("$d"); names+=("$id")
       fi
     done
-    if [[ ${#orphan[@]} -gt 0 ]]; then
-      item "$(dir_bytes "${orphan[@]}")" "$(printf "${MSG[FLATPAK_ORPHAN_ITEM]}" "${#orphan[@]}" "$(basename -a "${orphan[@]}" | xargs)")"
-      for d in "${orphan[@]}"; do run rm -rf -- "${d:?}"; done
+    if (( ${#orphan[@]} > 0 )); then
+      join "$SEP" "${names[@]}"; msg N_FLATPAK_DATA "${#names[@]}" "$REPLY"
+      add_row "$(bytes_of "${orphan[@]}")" "${MSG[L_FLATPAK_DATA]}" "$REPLY" remove_paths "${orphan[@]}"
     fi
-    if [[ ${#caches[@]} -gt 0 ]]; then
-      item "$(dir_bytes "${caches[@]}")" "${MSG[FLATPAK_APPCACHE_ITEM]}"
-      for d in "${caches[@]}"; do rm_contents "$d"; done
+    if (( ${#caches[@]} > 0 )); then
+      bytes=$(bytes_of "${caches[@]}")
+      msg N_FLATPAK_CACHE "${#caches[@]}"
+      (( bytes > 65536 )) && add_row "$bytes" "${MSG[L_FLATPAK_CACHE]}" "$REPLY" empty_dirs "${caches[@]}"
     fi
   fi
-  step_end
+  (( ${#R_FN[@]} > before )) || nothing "Flatpak"
 }
 
-step_media() {
-  local pics="" vids=""
-  if command -v xdg-user-dir >/dev/null 2>&1; then pics=$(xdg-user-dir PICTURES); vids=$(xdg-user-dir VIDEOS); fi
-  # xdg-user-dir falls back to $HOME itself when a dir is not configured
-  [[ -z "$pics" || "$pics" == "$HOME" ]] && pics="$HOME/Pictures"
-  [[ -z "$vids" || "$vids" == "$HOME" ]] && vids="$HOME/Videos"
-  local -a dirs=("$pics/Screenshots" "$vids/wf-recorder" "$vids/shorin-screenrec-menu")
-  local -a cond=(-type f)
-  if [[ "$MEDIA_DAYS" -gt 0 ]]; then step "${MSG[T_MEDIA]}" "$MEDIA_DAYS"; cond+=(-mtime "+$MEDIA_DAYS")
-  else step "${MSG[T_MEDIA_ALL]}"; fi
-  local d n
-  for d in "${dirs[@]}"; do
-    [[ -d "$d" ]] || continue
-    n=$(find "$d" -xdev "${cond[@]}" 2>/dev/null | wc -l)
-    [[ $n -eq 0 ]] && continue
-    item "$(find_bytes "$d" -xdev "${cond[@]}")" "$(printf "${MSG[MEDIA_ITEM]}" "${d/#$HOME/\~}" "$n")"
-    run find "$d" -xdev "${cond[@]}" -delete 2>/dev/null || true
-    run find "$d" -xdev -mindepth 1 -type d -empty -delete 2>/dev/null || true
-  done
-  step_end
-}
+is_btrfs_root() { [[ "$(findmnt -f -n -o FSTYPE /)" == btrfs ]]; }
 
-snapper_configs() { sudo LC_ALL=C snapper list-configs 2>/dev/null | awk -F '|' 'NR>2 {print $1}' | xargs -n1 2>/dev/null || true; }
+scan_snapshots() {
+  command -v btrfs >/dev/null 2>&1 && is_btrfs_root || return
+  status "${MSG[SCANNING]}" "${MSG[L_SNAP]}"
+  local conf id desc newest path
+  local -a confs=() ids=() backups=() old=()
 
-step_snapshots() {
-  command -v btrfs >/dev/null 2>&1 && findmnt -f -n -o FSTYPE / | grep -q btrfs || return 0
   if command -v snapper >/dev/null 2>&1; then
-    local conf
+    mapfile -t confs < <(sudo snapper --csvout list-configs --columns config 2>/dev/null | tail -n +2)
     if is_all; then
-      step "${MSG[T_SNAP_ALL]}"
-      while IFS= read -r conf; do
-        [[ -z "$conf" ]] && continue
-        if ! snapper -c "$conf" get-config >/dev/null 2>&1; then
-          run sudo snapper -c "$conf" set-config ALLOW_GROUPS=wheel SYNC_ACL=yes >/dev/null 2>&1 || true
-        fi
-        local -a ids=()
-        while IFS='|' read -r snap_id _ _ _ _ _ snap_desc _; do
-          snap_id=$(echo "$snap_id" | xargs); snap_desc=$(echo "$snap_desc" | xargs)
-          [[ ! "$snap_id" =~ ^[0-9]+$ ]] && continue
-          [[ "$snap_id" == "0" ]] && continue                 # 0 is the live system
-          [[ "${snap_desc,,}" == before* ]] && continue        # keep 'Before' nodes
-          ids+=("$snap_id")
-        done < <(sudo LC_ALL=C snapper -c "$conf" list 2>/dev/null)
-        [[ ${#ids[@]} -eq 0 ]] && continue
-        item -1 "$(printf "${MSG[SNAP_ALL_ITEM]}" "$conf" "${#ids[@]}" "$(printf '#%s ' "${ids[@]}" | xargs)")"
-        if [[ "$PREVIEW" == false ]]; then
-          sudo snapper -c "$conf" delete "${ids[@]}" >/dev/null 2>&1 || true
-        fi
-      done < <(snapper_configs)
-    else
-      step "${MSG[T_SNAP]}"
-      while IFS= read -r conf; do
-        [[ -z "$conf" ]] && continue
-        item -1 "$(printf "${MSG[SNAP_ITEM]}" "$conf")"
-        if [[ "$PREVIEW" == false ]]; then
-          sudo snapper -c "$conf" cleanup number >/dev/null 2>&1 || true
-          sudo snapper -c "$conf" cleanup timeline >/dev/null 2>&1 || true
-          sudo snapper -c "$conf" cleanup empty-pre-post >/dev/null 2>&1 || true
-        fi
-      done < <(snapper_configs)
+      for conf in "${confs[@]}"; do
+        ids=()
+        # 用 CSV 按列名读取：表格的列数会随 btrfs 配额变化，按位置取会把 Before 节点认错
+        while IFS=$'\t' read -r id desc; do
+          [[ "$id" =~ ^[1-9][0-9]*$ ]] || continue          # 0 号是当前系统
+          desc=${desc#\"}
+          [[ "${desc,,}" == before* ]] && continue
+          ids+=("$id")
+        done < <(sudo snapper --csvout --separator $'\t' -c "$conf" list --columns number,description 2>/dev/null)
+        (( ${#ids[@]} > 0 )) || continue
+        msg N_SNAP_ALL "$conf" "${#ids[@]}"
+        add_row -1 "${MSG[L_SNAP]}" "$REPLY" sudo snapper -c "$conf" delete "${ids[@]}"
+      done
+    elif (( ${#confs[@]} > 0 )); then
+      join "$SEP" "${confs[@]}"; msg N_SNAP "$REPLY"
+      add_row -1 "${MSG[L_SNAP]}" "$REPLY" clean_snapshots "${confs[@]}"
     fi
-    step_end
   fi
 
-  # btrfs-assistant backups (*_backup_20*) at the top level of the filesystem
-  step "${MSG[T_BTRFS_BA]}"
-  local dev mnt; dev=$(findmnt -n -o SOURCE / | cut -d'[' -f1); mnt=$(mktemp -d /tmp/btrfs_clean_XXXX)
-  if sudo mount -t btrfs -o subvolid=5 "$dev" "$mnt" 2>/dev/null; then
-    local -a subvols=(); local s
-    while IFS= read -r -d '' s; do sudo btrfs subvolume show "$s" >/dev/null 2>&1 && subvols+=("$s"); done \
-      < <(sudo find "$mnt" -maxdepth 1 -type d -name "*_backup_20*" -print0 2>/dev/null | sort -z)
-    if [[ ${#subvols[@]} -gt 0 ]] && ! is_all; then
-      note "$(printf "${MSG[BTRFS_BA_KEEP]}" "$(basename "${subvols[-1]}")")"
-      unset 'subvols[-1]'
-    fi
-    for s in "${subvols[@]}"; do
-      item -1 "$(basename "$s")"
-      run sudo btrfs subvolume delete "$s" >/dev/null 2>&1 || true
-    done
-    sudo umount "$mnt" 2>/dev/null || true
+  # btrfs-assistant 恢复快照时留下的备份子卷 (顶层的 *_backup_20*)，不含当前挂载的
+  local mounted; mounted=$(findmnt -rn -t btrfs -o FSROOT)
+  mapfile -t backups < <(sudo btrfs subvolume list / 2>/dev/null |
+    sed -nE 's/^ID ([0-9]+) gen [0-9]+ top level 5 path ([^/]*_backup_20[^/]*)$/\2\t\1/p' | sort)
+  for path in "${backups[@]}"; do
+    grep -qxF -- "/${path%$'\t'*}" <<< "$mounted" || old+=("$path")
+  done
+  if (( ${#old[@]} > 0 )) && ! is_all; then
+    newest=${old[-1]%$'\t'*}
+    unset 'old[-1]'
   fi
-  rmdir "$mnt" 2>/dev/null || true
-  if [[ "$PREVIEW" == false ]]; then sudo btrfs filesystem sync / >/dev/null 2>&1 || true; fi
-  step_end
+  if (( ${#old[@]} > 0 )); then
+    if is_all; then msg N_BACKUP_ALL "${#old[@]}"; else msg N_BACKUP "${#old[@]}" "$newest"; fi
+    add_row -1 "${MSG[L_BACKUP]}" "$REPLY" clean_backups "${old[@]##*$'\t'}"
+  else
+    nothing "${MSG[L_BACKUP]}"
+  fi
+}
+clean_snapshots() {
+  local conf algorithm rc=0
+  for conf in "$@"; do
+    for algorithm in number timeline empty-pre-post; do
+      sudo snapper -c "$conf" cleanup "$algorithm" || rc=1
+    done
+  done
+  return "$rc"
+}
+clean_backups() {
+  local id rc=0
+  for id in "$@"; do sudo btrfs subvolume delete --subvolid "$id" / || rc=1; done
+  return "$rc"
 }
 
-# ---- dev caches: official prune commands only, never project directories ----
-step_dev_caches() {
-  is_dev || return 0
-  step "${MSG[T_DEV]}"
-  local dir
+# ----------------------------------------------------------------------
+# 个人文件
+# ----------------------------------------------------------------------
+scan_trash() {
+  status "${MSG[SCANNING]}" "${MSG[L_TRASH]}"
+  local -a dirs=() shown=()
+  local mount dir
+  dir="$DATA_HOME/Trash"
+  [[ -n "$(find "$dir" -mindepth 2 -print -quit 2>/dev/null)" ]] && dirs+=("$dir")
+  while IFS= read -r mount; do
+    [[ "$mount" == /run/media/* || "$mount" == /media/* || "$mount" == /mnt/* ]] || continue
+    dir="$mount/.Trash-$UID"
+    [[ -n "$(find "$dir" -mindepth 2 -print -quit 2>/dev/null)" ]] && dirs+=("$dir")
+  done < <(findmnt -n -l -o TARGET 2>/dev/null)
+  (( ${#dirs[@]} > 0 )) || { nothing "${MSG[L_TRASH]}"; return; }
+  for dir in "${dirs[@]}"; do shown+=("${dir/#$HOME/\~}"); done
+  join "$SEP" "${shown[@]}"
+  add_row "$(bytes_of "${dirs[@]}")" "${MSG[L_TRASH]}" "$REPLY" empty_dirs "${dirs[@]}"
+}
 
-  dev_item() { # dev_item BYTES LABEL CMD...
-    local bytes=$1 label=$2; shift 2
-    item "$bytes" "$label"
-    if [[ "$PREVIEW" == false ]]; then "$@" >/dev/null 2>&1 || true; fi
-  }
-  wipe_dir() { find "$1" -mindepth 1 -xdev -delete; }
+# 按 find 条件删除文件，并移除因此变空的子目录
+delete_files() {   # 目录数量 目录... 条件...
+  local n=$1; shift
+  local -a dirs=("${@:1:n}") cond=("${@:n+1}")
+  local rc=0
+  find "${dirs[@]}" -xdev "${cond[@]}" -delete || rc=1
+  find "${dirs[@]}" -xdev -mindepth 1 -type d -empty -delete || rc=1
+  return "$rc"
+}
+
+scan_thumbnails() {
+  local dir="$CACHE_HOME/thumbnails" count bytes
+  local -a cond=(-type f)
+  [[ -d "$dir" ]] || return
+  status "${MSG[SCANNING]}" "${MSG[L_THUMB]}"
+  is_all || cond+=(-mtime "+$THUMB_DAYS")
+  read -r count bytes < <(count_files "$dir" -xdev "${cond[@]}")
+  (( count > 0 )) || { nothing "${MSG[L_THUMB]}"; return; }
+  if is_all; then msg N_THUMB_ALL "$count"; else msg N_THUMB "$count" "$THUMB_DAYS"; fi
+  add_row "$bytes" "${MSG[L_THUMB]}" "$REPLY" find "$dir" -xdev "${cond[@]}" -delete
+}
+
+scan_media() {
+  status "${MSG[SCANNING]}" "${MSG[L_MEDIA]}"
+  local pictures="" videos="" d count bytes
+  local -a dirs=() cond=(-type f)
+  if command -v xdg-user-dir >/dev/null 2>&1; then
+    pictures=$(xdg-user-dir PICTURES); videos=$(xdg-user-dir VIDEOS)
+  fi
+  # 目录没有配置时 xdg-user-dir 返回 $HOME 本身
+  [[ -z "$pictures" || "${pictures%/}" == "$HOME" ]] && pictures="$HOME/Pictures"
+  [[ -z "$videos" || "${videos%/}" == "$HOME" ]] && videos="$HOME/Videos"
+  for d in "$pictures/Screenshots" "$videos/wf-recorder" "$videos/shorin-screenrec-menu"; do
+    [[ -d "$d" ]] && dirs+=("$d")
+  done
+  (( ${#dirs[@]} > 0 )) || { nothing "${MSG[L_MEDIA]}"; return; }
+  (( MEDIA_DAYS > 0 )) && cond+=(-mtime "+$MEDIA_DAYS")
+  read -r count bytes < <(count_files "${dirs[@]}" -xdev "${cond[@]}")
+  (( count > 0 )) || { nothing "${MSG[L_MEDIA]}"; return; }
+  if (( MEDIA_DAYS > 0 )); then msg N_MEDIA "$count" "$MEDIA_DAYS"; else msg N_MEDIA_ALL "$count"; fi
+  add_row "$bytes" "${MSG[L_MEDIA]}" "$REPLY" delete_files "${#dirs[@]}" "${dirs[@]}" "${cond[@]}"
+}
+
+scan_desktop_history() {   # 仅 all 模式：剪贴板历史与桌面索引
+  is_all || return
+  local ctl
+  if command -v cliphist >/dev/null 2>&1 && [[ -f "$CACHE_HOME/cliphist/db" ]]; then
+    add_row "$(bytes_of "$CACHE_HOME/cliphist")" "${MSG[L_CLIP]}" "${MSG[N_CLIP]}" cliphist wipe
+  fi
+  ctl=$(command -v balooctl6 || command -v balooctl)
+  if [[ -n "$ctl" && -d "$DATA_HOME/baloo" ]]; then
+    msg N_INDEX baloo
+    add_row "$(bytes_of "$DATA_HOME/baloo")" "${MSG[L_INDEX]}" "$REPLY" "$ctl" purge
+  fi
+  if command -v tracker3 >/dev/null 2>&1 && [[ -d "$CACHE_HOME/tracker3" ]]; then
+    msg N_INDEX tracker3
+    add_row "$(bytes_of "$CACHE_HOME/tracker3")" "${MSG[L_INDEX]}" "$REPLY" reset_tracker
+  fi
+}
+reset_tracker() { tracker3 reset --filesystem < <(yes 2>/dev/null); }
+
+# ----------------------------------------------------------------------
+# 开发工具缓存 (dev / all)：优先用工具自带的清理命令，从不进入项目目录
+# ----------------------------------------------------------------------
+# 目录存在且不为空时登记一项，说明为目录路径
+add_dir_row() {   # LABEL DIR FUNCTION [ARGS...]
+  local label=$1 dir=$2; shift 2
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  size_later "$dir"
+  add_row -1 "$label" "${dir/#$HOME/\~}" "$@"
+}
+
+scan_dev() {
+  is_dev || return
+  status "${MSG[SCANNING]}" "${MSG[L_DEV]}"
+  local before=${#R_FN[@]} dir engine reclaim bytes home
+  local -a dirs=()
 
   if command -v npm >/dev/null 2>&1; then
-    dir=$(npm config get cache 2>/dev/null || true); [[ -d "${dir:-/nonexistent}/_cacache" ]] && dev_item "$(dir_bytes "$dir/_cacache")" "npm cache  ${dir/#$HOME/\~}" npm cache clean --force
+    dir=$(npm config get cache 2>/dev/null)
+    add_dir_row npm "${dir:+$dir/_cacache}" npm cache clean --force
   fi
   if command -v pnpm >/dev/null 2>&1; then
-    dir=$(pnpm store path 2>/dev/null || true); [[ -d "${dir:-/nonexistent}" ]] && dev_item -1 "pnpm store prune  ${dir/#$HOME/\~}" pnpm store prune
+    dir=$(pnpm store path 2>/dev/null)
+    [[ -n "$dir" && -d "$dir" ]] && add_row -1 pnpm "${dir/#$HOME/\~}" pnpm store prune
   fi
-  if command -v yarn >/dev/null 2>&1; then
-    dir=$(yarn cache dir 2>/dev/null || true); [[ -d "${dir:-/nonexistent}" ]] && dev_item "$(dir_bytes "$dir")" "yarn cache  ${dir/#$HOME/\~}" yarn cache clean
-  fi
-  if command -v bun >/dev/null 2>&1; then
-    dir="$HOME/.bun/install/cache"; [[ -d "$dir" ]] && dev_item "$(dir_bytes "$dir")" "bun cache  ${dir/#$HOME/\~}" bun pm cache rm
-  fi
-  if command -v pip >/dev/null 2>&1; then
-    dir=$(pip cache dir 2>/dev/null || true); [[ -d "${dir:-/nonexistent}" ]] && dev_item "$(dir_bytes "$dir")" "pip cache  ${dir/#$HOME/\~}" pip cache purge
-  fi
+  command -v yarn >/dev/null 2>&1 && add_dir_row yarn "$(yarn cache dir 2>/dev/null)" yarn cache clean
+  command -v bun >/dev/null 2>&1 && add_dir_row bun "$HOME/.bun/install/cache" bun pm cache rm
+  command -v pip >/dev/null 2>&1 && add_dir_row pip "$(pip cache dir 2>/dev/null)" pip cache purge
   if command -v uv >/dev/null 2>&1; then
-    dir=$(uv cache dir 2>/dev/null || true)
-    if [[ -d "${dir:-/nonexistent}" ]]; then
-      if is_all; then dev_item "$(dir_bytes "$dir")" "uv cache clean  ${dir/#$HOME/\~}" uv cache clean
-      else dev_item -1 "uv cache prune  ${dir/#$HOME/\~}" uv cache prune; fi
+    dir=$(uv cache dir 2>/dev/null)
+    if is_all; then
+      add_dir_row uv "$dir" uv cache clean
+    elif [[ -n "$dir" && -d "$dir" ]]; then
+      add_row -1 uv "${dir/#$HOME/\~}" uv cache prune
     fi
   fi
   if command -v cargo >/dev/null 2>&1; then
-    local ch="${CARGO_HOME:-$HOME/.cargo}"; local -a cd=()
-    for dir in "$ch/registry/cache" "$ch/registry/src" "$ch/git/checkouts"; do [[ -d "$dir" ]] && cd+=("$dir"); done
-    [[ ${#cd[@]} -gt 0 ]] && dev_item "$(dir_bytes "${cd[@]}")" "cargo registry cache / src, git checkouts  ${ch/#$HOME/\~}" bash -c 'for d in "$@"; do find "$d" -mindepth 1 -xdev -delete; done' _ "${cd[@]}"
+    home=${CARGO_HOME:-$HOME/.cargo}
+    for dir in "$home/registry/cache" "$home/registry/src" "$home/git/checkouts"; do [[ -d "$dir" ]] && dirs+=("$dir"); done
+    (( ${#dirs[@]} > 0 )) && { size_later "${dirs[@]}"; add_row -1 cargo "${MSG[N_CARGO]}" empty_dirs "${dirs[@]}"; }
   fi
   if command -v go >/dev/null 2>&1; then
-    local gm gc; gm=$(go env GOMODCACHE 2>/dev/null || true); gc=$(go env GOCACHE 2>/dev/null || true)
-    [[ -d "${gm:-/nonexistent}" || -d "${gc:-/nonexistent}" ]] && dev_item "$(dir_bytes "${gm:-/nonexistent}" "${gc:-/nonexistent}")" "go module & build cache" go clean -modcache -cache
+    dirs=()
+    for dir in "$(go env GOMODCACHE 2>/dev/null)" "$(go env GOCACHE 2>/dev/null)"; do [[ -n "$dir" && -d "$dir" ]] && dirs+=("$dir"); done
+    (( ${#dirs[@]} > 0 )) && { size_later "${dirs[@]}"; add_row -1 go "${MSG[N_GO]}" go clean -modcache -cache; }
   fi
-  local gh="${GRADLE_USER_HOME:-$HOME/.gradle}"
-  [[ -d "$gh/caches" ]] && dev_item "$(dir_bytes "$gh/caches")" "gradle caches  ${gh/#$HOME/\~}/caches" wipe_dir "$gh/caches"
-  is_all && [[ -d "$gh/wrapper/dists" ]] && dev_item "$(dir_bytes "$gh/wrapper/dists")" "gradle wrapper dists" wipe_dir "$gh/wrapper/dists"
-  if command -v conda >/dev/null 2>&1; then dev_item -1 "conda clean --all" conda clean -ay; fi
+  home=${GRADLE_USER_HOME:-$HOME/.gradle}
+  add_dir_row gradle "$home/caches" empty_dirs "$home/caches"
+  if is_all && [[ -d "$home/wrapper/dists" ]]; then
+    size_later "$home/wrapper/dists"
+    add_row -1 "gradle wrapper" "${MSG[N_GRADLE_DIST]}" empty_dirs "$home/wrapper/dists"
+  fi
+  command -v conda >/dev/null 2>&1 && add_row -1 conda "${MSG[N_CONDA]}" conda clean -ay
 
-  local eng
-  for eng in docker podman; do
-    command -v "$eng" >/dev/null 2>&1 || continue
-    "$eng" info >/dev/null 2>&1 || continue
+  for engine in docker podman; do
+    command -v "$engine" >/dev/null 2>&1 && "$engine" info >/dev/null 2>&1 || continue
     if is_all; then
-      local recl recl_b; recl=$("$eng" system df 2>/dev/null | awk 'NR>1 && $1=="Images"{print $(NF-1)}' || true)
-      recl_b=$(numfmt --from=si "${recl%B}" 2>/dev/null || echo -1)
-      dev_item "$recl_b" "$(printf "${MSG[DOCKER_ALL_ITEM]}" "$eng")" bash -c '"$1" image prune -af && "$1" builder prune -af' _ "$eng"
+      reclaim=$("$engine" system df 2>/dev/null | awk 'NR > 1 && $1 == "Images" { for (i = NF; i > 0; i--) if ($i ~ /^[0-9.]+[kKMGT]?B$/) { print $i; exit } }')
+      bytes=$(numfmt --from=si "$(sed 's/B$//; s/k$/K/' <<< "$reclaim")" 2>/dev/null) || bytes=-1
+      (( bytes == 0 )) && continue
+      add_row "$bytes" "$engine" "${MSG[N_DOCKER_ALL]}" run_all "$engine image prune -af" "$engine builder prune -af"
     else
-      dev_item -1 "$(printf "${MSG[DOCKER_ITEM]}" "$eng")" bash -c '"$1" image prune -f && "$1" builder prune -f' _ "$eng"
+      add_row -1 "$engine" "${MSG[N_DOCKER]}" run_all "$engine image prune -f" "$engine builder prune -f"
     fi
   done
 
   if command -v debtap >/dev/null 2>&1 && [[ -d /var/cache/debtap ]]; then
-    dev_item "$(sudo_dir_bytes /var/cache/debtap)" "debtap database  /var/cache/debtap (rebuilt by debtap -u)" sudo find /var/cache/debtap -mindepth 1 -xdev -delete
+    size_later --sudo /var/cache/debtap
+    add_row -1 debtap "${MSG[N_DEBTAP]}" sudo find /var/cache/debtap -mindepth 1 -xdev -delete
   fi
-  for dir in "$CACHE_HOME/zig" "$CACHE_HOME/node-gyp" "$CACHE_HOME/electron" "$CACHE_HOME/electron-builder"; do
-    [[ -d "$dir" ]] && [[ "$(dir_bytes "$dir")" -gt 4096 ]] && dev_item "$(dir_bytes "$dir")" "${dir/#$HOME/\~}" wipe_dir "$dir"
+  for dir in zig node-gyp electron electron-builder; do
+    add_dir_row "$dir" "$CACHE_HOME/$dir" empty_dirs "$CACHE_HOME/$dir"
   done
   if is_all && [[ -d "$CACHE_HOME/ms-playwright" ]]; then
-    dev_item "$(dir_bytes "$CACHE_HOME/ms-playwright")" "playwright browsers  ~/.cache/ms-playwright" wipe_dir "$CACHE_HOME/ms-playwright"
+    size_later "$CACHE_HOME/ms-playwright"
+    add_row -1 playwright "${MSG[N_PLAYWRIGHT]}" empty_dirs "$CACHE_HOME/ms-playwright"
   fi
-  step_end
+  collect_sizes
+  (( ${#R_FN[@]} > before )) || nothing "${MSG[L_DEV]}"
 }
 
-# ---- all mode: Electron app & browser caches, skipping running apps ----
-step_app_caches() {
-  is_all || return 0
-  step "${MSG[T_APPCACHE]}"
-  declare -A by_app=()
-  local p app
-  while IFS= read -r -d '' p; do
-    app="${p#$CONFIG_HOME/}"; app="${app%%/*}"
-    by_app[$app]="${by_app[$app]:-}${by_app[$app]:+$'\n'}$p"
-  done < <(find "$CONFIG_HOME" -mindepth 2 -maxdepth 3 -type d \( -name Cache -o -name 'Code Cache' -o -name GPUCache -o -name DawnCache -o -name DawnGraphiteCache -o -name DawnWebGPUCache -o -name CachedData \) -print0 2>/dev/null)
-  while IFS= read -r -d '' p; do
-    app="${p#$CACHE_HOME/}"; app="${app%%/*}"
-    by_app[$app]="${by_app[$app]:-}${by_app[$app]:+$'\n'}$p"
-  done < <(find "$CACHE_HOME" -mindepth 2 -maxdepth 4 -type d \( -name Cache -o -name 'Code Cache' -o -name GPUCache -o -name cache2 \) -print0 2>/dev/null)
+# ----------------------------------------------------------------------
+# 应用与浏览器缓存 (all)：跳过正在运行的应用
+# ----------------------------------------------------------------------
+scan_apps() {
+  is_all || return
+  status "${MSG[SCANNING]}" "${MSG[L_APP]}"
+  local path app pattern processes bytes rest_bytes=0 before=${#R_FN[@]}
+  local -a dirs=() rest_dirs=() rest_names=()
+  local -A by_app=()
+  local -A process_name=([mozilla]=firefox [BraveSoftware]=brave [google-chrome]=chrome [microsoft-edge]=msedge [google-chrome-headless]=chrome)
 
-  declare -A proc_name=([mozilla]=firefox [BraveSoftware]=brave [google-chrome]=chrome [microsoft-edge]=msedge [google-chrome-headless]=chrome)
-  local pid
+  while IFS= read -r -d '' path; do
+    app=${path#"$CONFIG_HOME"/}; app=${app#"$CACHE_HOME"/}; app=${app%%/*}
+    by_app[$app]+="${by_app[$app]:+$'\n'}$path"
+  done < <(
+    find "$CONFIG_HOME" -mindepth 2 -maxdepth 3 -type d \( -name Cache -o -name 'Code Cache' -o -name GPUCache -o -name DawnCache -o -name DawnGraphiteCache -o -name DawnWebGPUCache -o -name CachedData \) -print0 2>/dev/null
+    find "$CACHE_HOME" -mindepth 2 -maxdepth 4 -type d \( -name Cache -o -name 'Code Cache' -o -name GPUCache -o -name cache2 \) -print0 2>/dev/null
+  )
+
+  # 名称须是命令行里完整的一段路径或单词，才算这个应用在运行
+  processes=$(ps -eo pid=,args= | awk -v self="$$" '$1 != self { $1 = ""; print }')
   while IFS= read -r app; do
-    [[ -z "$app" ]] && continue
-    local -a dirs; mapfile -t dirs <<< "${by_app[$app]}"
-    pid=$(app_running "${proc_name[$app]:-$app}")
-    if [[ -n "$pid" ]]; then _skip "${MSG[APPCACHE_RUNNING]}" "$app"; continue; fi
-    local bytes; bytes=$(dir_bytes "${dirs[@]}")
-    [[ "$bytes" -gt 65536 ]] || continue        # skip apps whose caches are effectively empty
-    item "$bytes" "$(printf "${MSG[APPCACHE_ITEM]}" "$app" "${#dirs[@]}")"
-    for p in "${dirs[@]}"; do rm_contents "$p"; done
+    [[ -n "$app" ]] || continue
+    pattern=$(sed 's/[][\\.*^$/+?(){}|]/\\&/g' <<< "${process_name[$app]:-$app}")
+    if grep -qiE -- "(^|[ /])$pattern([ /]|\$)" <<< "$processes"; then RUNNING+=("$app"); continue; fi
+    mapfile -t dirs <<< "${by_app[$app]}"
+    bytes=$(bytes_of "${dirs[@]}")
+    (( bytes > 65536 )) || continue
+    if (( bytes >= MIN_APP_SHOWN )); then
+      add_row "$bytes" "$app" "" empty_dirs "${dirs[@]}"
+    else
+      rest_bytes=$(( rest_bytes + bytes )); rest_dirs+=("${dirs[@]}"); rest_names+=("$app")
+    fi
   done < <(printf '%s\n' "${!by_app[@]}" | sort -f)
-  step_end
-}
 
-step_misc_all() {
-  is_all || return 0
-  step "${MSG[T_MISC]}"
-  if command -v cliphist >/dev/null 2>&1 && [[ -f "$CACHE_HOME/cliphist/db" ]]; then
-    item "$(dir_bytes "$CACHE_HOME/cliphist")" "${MSG[CLIP_ITEM]}"; run cliphist wipe >/dev/null 2>&1 || true
+  if (( ${#rest_names[@]} > 0 )); then
+    msg L_APP_REST "${#rest_names[@]}"; app=$REPLY
+    join "$SEP" "${rest_names[@]}"
+    add_row "$rest_bytes" "$app" "$REPLY" empty_dirs "${rest_dirs[@]}"
   fi
-  local bctl; bctl=$(command -v balooctl6 || command -v balooctl || true)
-  if [[ -n "$bctl" && -d "$DATA_HOME/baloo" ]]; then
-    item "$(dir_bytes "$DATA_HOME/baloo")" "$(printf "${MSG[INDEX_ITEM]}" baloo)"; run "$bctl" purge >/dev/null 2>&1 || true
-  fi
-  if command -v tracker3 >/dev/null 2>&1 && [[ -d "$CACHE_HOME/tracker3" ]]; then
-    item "$(dir_bytes "$CACHE_HOME/tracker3")" "$(printf "${MSG[INDEX_ITEM]}" tracker3)"
-    if [[ "$PREVIEW" == false ]]; then yes 2>/dev/null | tracker3 reset --filesystem >/dev/null 2>&1 || true; fi
-  fi
-  step_end
-}
-
-run_all_steps() {
-  step_orphans
-  step_pacman_cache
-  step_aur_cache
-  step_journal
-  step_coredump
-  step_trash_thumbs
-  step_flatpak
-  step_media
-  step_dev_caches
-  step_app_caches
-  step_misc_all
-  step_snapshots
+  (( ${#R_FN[@]} > before )) || nothing "${MSG[L_APP]}"
 }
 
 # ======================================================================
-# 7. Intro, confirmation, execution
+# 4. 清单与执行
 # ======================================================================
-mode_label() { case "$MODE" in all) echo "${MSG[MODE_ALL]}";; dev) echo "${MSG[MODE_DEV]}";; *) echo "${MSG[MODE_NORMAL]}";; esac; }
+ORDER=()        # 显示和执行的顺序：按分组，组内从大到小，大小未知的在最后
+TOTAL=0
+
+sort_rows() {
+  local id group rank=0
+  local -A group_rank=()
+  for id in "${!R_FN[@]}"; do
+    group=${R_GROUP[id]}
+    [[ -n "${group_rank[$group]:-}" ]] || group_rank[$group]=$(( ++rank ))
+    (( R_BYTES[id] > 0 )) && TOTAL=$(( TOTAL + R_BYTES[id] ))
+  done
+  mapfile -t ORDER < <(
+    for id in "${!R_FN[@]}"; do printf '%s %s %s\n' "${group_rank[${R_GROUP[id]}]}" "${R_BYTES[id]}" "$id"; done |
+      sort -k1,1n -k2,2nr -k3,3n | cut -d' ' -f3)
+}
+
+is_small() { (( R_BYTES[$1] >= 0 && R_BYTES[$1] < MIN_SHOWN )); }
+
+print_plan() {
+  local id group="" small=0 unknown=0 total_label=${MSG[TOTAL]}
+  LABEL_W=0
+  for id in "${ORDER[@]}"; do
+    is_small "$id" && continue
+    width_of "${R_LABEL[id]}"; (( REPLY > LABEL_W )) && LABEL_W=$REPLY
+  done
+  (( LABEL_W > 24 )) && LABEL_W=24
+
+  for id in "${ORDER[@]}"; do
+    if is_small "$id"; then small=$(( small + 1 )); continue; fi
+    (( R_BYTES[id] < 0 )) && unknown=1
+    if [[ "${R_GROUP[id]}" != "$group" ]]; then
+      group=${R_GROUP[id]}
+      printf '\n  %s%s%s\n' "$BOLD" "$group" "$NC"
+    fi
+    print_row " " "${R_BYTES[id]}" "${R_LABEL[id]}" "${R_NOTE[id]}"
+  done
+
+  (( unknown )) && total_label=${MSG[TOTAL_PLUS]}
+  if (( ${#ORDER[@]} > 0 )); then printf '\n'; print_row " " "$TOTAL" "$BOLD$total_label$NC" ""; fi
+  (( small + ${#RUNNING[@]} + ${#NOTHING[@]} > 0 )) && printf '\n'
+  if (( small > 0 )); then msg SMALL "$small"; note_line "$REPLY"; fi
+  if (( ${#RUNNING[@]} > 0 )); then join "$SEP" "${RUNNING[@]}"; msg RUNNING "$REPLY"; note_line "$REPLY"; fi
+  if (( ${#NOTHING[@]} > 0 )); then join "$SEP" "${NOTHING[@]}"; msg NONE "$REPLY"; note_line "$REPLY"; fi
+}
+
+CLEANED=0
+FAILED_LABELS=()
+
+run_row() {
+  local id=$1 label=${R_LABEL[$1]} freed reason
+  local -n row_args="R_ARGS_$id"
+  status "${MSG[CLEANING]}" "$label"
+  ROW_ID=$id; FREED=""
+  if "${R_FN[id]}" "${row_args[@]}" >/dev/null 2>"$TMP/err" </dev/null; then
+    freed=${FREED:-${R_BYTES[id]}}
+    (( freed < 0 && R_BYTES[id] >= 0 )) && freed=0
+    clear_status
+    is_small "$id" || print_row "$GREEN$OK_MARK$NC" "$freed" "$label" ""
+  else
+    freed=${FREED:-0}
+    (( freed < 0 )) && freed=0
+    reason=$(grep -v '^[[:space:]]*$' "$TMP/err" | tail -1)
+    clear_status
+    print_row "$RED$FAIL_MARK$NC" "$(( freed > 0 ? freed : -1 ))" "$label" "$reason"
+    FAILED_LABELS+=("$label")
+  fi
+  (( freed > 0 )) && CLEANED=$(( CLEANED + freed ))
+  return 0
+}
+
+# / 与 $HOME 所在文件系统的可用空间 (同一文件系统只算一次)
+avail_bytes() {
+  df -B1 --output=source,avail / "$HOME" 2>/dev/null | awk 'NR > 1 && !seen[$1]++ { s += $2 } END { printf "%d\n", s }'
+}
+
+# ======================================================================
+# 5. 主流程
+# ======================================================================
+command -v pacman >/dev/null 2>&1 || die "${MSG[NO_PACMAN]}"
+
+shopt -s nullglob
+CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+DB_PATH=$(pacman-conf DBPath 2>/dev/null | sed 's:/*$::'); DB_PATH=${DB_PATH:-/var/lib/pacman}
+mapfile -t PAC_CACHE_DIRS < <(pacman-conf CacheDir 2>/dev/null | sed 's:/*$::' | grep .)
+(( ${#PAC_CACHE_DIRS[@]} > 0 )) || PAC_CACHE_DIRS=(/var/cache/pacman/pkg)
+
+SUDO_PID=""
+TMP=$(mktemp -d) || exit 1
+on_exit() {
+  if [[ -n "$SUDO_PID" ]]; then pkill -P "$SUDO_PID" 2>/dev/null; kill "$SUDO_PID" 2>/dev/null; fi
+  (( ${#SIZE_JOBS[@]} > 0 )) && kill "${SIZE_JOBS[@]}" 2>/dev/null
+  rm -rf -- "$TMP"
+}
+trap on_exit EXIT
+exec 3>&1      # 中断时当前项目的输出可能正被重定向，提示要写到原来的标准输出
+trap '{ clear_status; printf "\n  %s\n\n" "${MSG[INTERRUPTED]}"; } >&3; exit 130' INT TERM HUP
 
 AVAIL_BEFORE=$(avail_bytes)
-printf "\n${H_CYAN}%s${NC}\n" "${MSG[INTRO_HEADER]}"
-printf "${MSG[MODE_LINE]}" "$(mode_label)"
-[[ "$DRY_RUN" == true ]] && printf "  ${H_YELLOW}%s${NC}" "${MSG[PREVIEW_TAG]}"
-printf "    ${MSG[AVAIL]}\n" "$(fmt_bytes "$AVAIL_BEFORE")"
+case "$MODE" in all) color=$RED ;; dev) color=$YELLOW ;; *) color=$GREEN ;; esac
+fmt_bytes "$AVAIL_BEFORE"; msg AVAIL "$REPLY"
+header="  $BOLD${MSG[TITLE]}$NC $DIM·$NC $color${MSG[MODE_$MODE]}$NC"
+[[ "$DRY_RUN" == true ]] && header+=" $DIM·$NC $YELLOW${MSG[PREVIEW]}$NC"
+printf '\n%s %s· %s%s\n' "$header" "$DIM" "$REPLY" "$NC"
 
-if [[ "$DRY_RUN" == false ]] && { is_all || [[ "$SKIP_CONFIRM" == false ]]; }; then
-  printf "%s\n" "${MSG[DESC_TITLE]}"
-  printf "  %s\n" "${MSG[DESC_1]}" "${MSG[DESC_2]}" "${MSG[DESC_3]}"
-  printf "  ${MSG[DESC_4]}\n" "$JOURNAL_KEEP_TIME" "$JOURNAL_KEEP_SIZE"
-  printf "  %s\n" "${MSG[DESC_5]}"
-  printf "  ${MSG[DESC_6]}\n" "$THUMB_DAYS"
-  printf "  %s\n" "${MSG[DESC_7]}"
-  if [[ "$MEDIA_DAYS" -gt 0 ]]; then printf "  ${MSG[DESC_8]}\n" "$MEDIA_DAYS"; else printf "  %s\n" "${MSG[DESC_8_ALL]}"; fi
-  printf "  %s\n" "${MSG[DESC_9]}"
-  is_dev && printf "  ${H_YELLOW}%s${NC}\n" "${MSG[DESC_DEV]}"
-  if is_all; then
-    printf "  ${H_RED}%s${NC}\n" "${MSG[DESC_ALL_1]}" "${MSG[DESC_ALL_2]}" "${MSG[DESC_ALL_3]}"
-    # ALL mode always asks, regardless of --yes
-    printf "\n${H_RED}%s ${NC}" "${MSG[ASK_CONFIRM_ALL]}"
-    read -r confirm || true
-    case "$confirm" in [yY][eE][sS]|[yY]) ;; *) printf "%s\n" "${MSG[ABORT]}"; exit 0 ;; esac
-  else
-    printf "${DIM}%s${NC}\n" "${MSG[DESC_HINT]}"
-    printf "\n${H_YELLOW}%s ${NC}" "${MSG[ASK_CONFIRM]}"
-    read -r confirm || true
-    case "$confirm" in [yY][eE][sS]|[yY]|"") ;; *) printf "%s\n" "${MSG[ABORT]}"; exit 0 ;; esac
+if ! sudo -n true 2>/dev/null; then
+  printf '\n'; note_line "${MSG[NEED_SUDO]}"
+  sudo -v || die "${MSG[SUDO_FAIL]}"
+fi
+( while true; do sudo -n true; sleep 60; done ) >/dev/null 2>&1 &
+SUDO_PID=$!
+
+scan_packages
+GROUP=${MSG[G_PKG]};   scan_package_cache; scan_aur
+GROUP=${MSG[G_SYS]};   scan_journal; scan_coredumps; scan_flatpak; scan_snapshots
+GROUP=${MSG[G_FILES]}; scan_trash; scan_thumbnails; scan_media; scan_desktop_history
+GROUP=${MSG[G_DEV]};   scan_dev
+GROUP=${MSG[G_APP]};   scan_apps
+clear_status
+sort_rows
+
+print_plan
+if [[ -n "$PKG_ERROR" ]]; then
+  msg PKG_ERROR "$PKG_ERROR"; printf '\n  %s%s%s\n' "$YELLOW" "$REPLY" "$NC"
+elif (( ${#PKG_FULL[@]} > 0 )); then
+  print_packages
+fi
+printf '\n'
+
+if [[ "$DRY_RUN" == true ]]; then
+  note_line "${MSG[PREVIEW_DONE]}"
+  printf '\n'
+  exit 0
+fi
+
+# 先问完所有问题再开始，之后不需要守着
+if (( ${#PKG_FULL[@]} > 0 )); then
+  msg ASK_PKG "${#PKG_FULL[@]}"
+  if [[ "$ASSUME_YES" == true ]] || ask N "$REPLY"; then
+    GROUP=""
+    add_row "$PKG_BYTES" "${MSG[L_REMOVE]}" "" remove_packages "${PKG_TARGETS[@]}"
+    ORDER=("$(( NEXT_ID - 1 ))" "${ORDER[@]}")      # 先卸载，它们的安装包随后会从缓存中清掉
+    width_of "${MSG[L_REMOVE]}"; (( REPLY > LABEL_W )) && LABEL_W=$REPLY
   fi
 fi
-printf "\n"
-_info "${MSG[HELPER_USE]}" "$PKG_MNGR"
-
-# sudo keep-alive (needed for preview too: journal size, coredump, snapper)
-if sudo -n true 2>/dev/null || sudo -v; then
-  ( while true; do sudo -n true; sleep 60; done ) >/dev/null 2>&1 &
-  SUDO_PID=$!
-  trap 'pkill -P $SUDO_PID 2>/dev/null; kill $SUDO_PID 2>/dev/null || true' EXIT
-else
-  _error "${MSG[SUDO_FAIL]}"
+if (( ${#ORDER[@]} == 0 )); then
+  printf '  %s\n\n' "${MSG[ALREADY]}"
+  exit 0
+fi
+if is_all; then
+  ask N "${MSG[ASK_ALL]}" "$RED" || { printf '\n  %s\n\n' "${MSG[CANCEL]}"; exit 0; }
+elif [[ "$ASSUME_YES" == false ]]; then
+  [[ "$MODE" == normal ]] && note_line "${MSG[HINT]}"
+  ask Y "${MSG[ASK_RUN]}" || { printf '\n  %s\n\n' "${MSG[CANCEL]}"; exit 0; }
 fi
 
-[[ "$DRY_RUN" == true ]] && PREVIEW=true
-run_all_steps
+printf '\n'
+for id in "${ORDER[@]}"; do run_row "$id"; done
 
-printf "\n"
-if [[ "$PREVIEW" == true ]]; then
-  _preview "${MSG[DRY_DONE]}" "$(fmt_bytes "$TOTAL_BYTES")"
-else
-  sync
-  AVAIL_AFTER=$(avail_bytes)
-  _success "${MSG[DONE]}" "$(fmt_bytes "$TOTAL_BYTES")" "$(fmt_bytes "$AVAIL_BEFORE")" "$(fmt_bytes "$AVAIL_AFTER")"
-  if findmnt -f -n -o FSTYPE / | grep -q btrfs && command -v snapper >/dev/null 2>&1; then
-    printf "%s${DIM}%s${NC}\n" "$INDENT" "${MSG[BTRFS_NOTE]}"
-  fi
+sync
+is_btrfs_root && sudo btrfs filesystem sync / >/dev/null 2>&1
+printf '\n'
+print_row " " "$CLEANED" "$BOLD$GREEN${MSG[DONE]}$NC" ""
+fmt_bytes "$AVAIL_BEFORE"; before=$REPLY
+fmt_bytes "$(avail_bytes)"; msg AVAIL_CHANGE "$before" "$REPLY"
+printf '\n'
+note_line "$REPLY"
+if ! is_all && is_btrfs_root && command -v snapper >/dev/null 2>&1; then note_line "${MSG[BTRFS_NOTE]}"; fi
+if (( ${#FAILED_LABELS[@]} > 0 )); then
+  join "$SEP" "${FAILED_LABELS[@]}"; msg FAILED "$REPLY"
+  printf '  %s%s%s\n\n' "$RED" "$REPLY" "$NC"
+  exit 1
 fi
+printf '\n'
