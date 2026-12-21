@@ -20,6 +20,7 @@ NEWS_SOURCE="official"
 SHOW_LIST=0
 MIRROR_MAX_DAYS=30
 MIRRORS_CHANGED=0
+DB_STALE=0
 
 # 按 gettext 的优先级判断：LC_ALL > LC_MESSAGES > LANG；
 # 非 C/POSIX locale 时 LANGUAGE (如 zh_CN:en) 优先生效
@@ -130,11 +131,14 @@ if [[ "$UI_LANG" == "zh" ]]; then
   MSG[MIR_NO_SCRIPT]="未找到 mirror-update 脚本，跳过镜像源更新。"
 
   MSG[STEP_SYNC]="同步数据库并更新密钥环..."
+  MSG[SYNC_FAIL]="软件数据库同步失败，看不到最新的软件包。是否仍用现有数据库升级？"
+  MSG[SYNC_ABORT]="已停止，没有升级任何软件包。请检查网络或镜像源后重新运行 sysup。"
   MSG[KEYRING_OK]="数据库与密钥环已同步。"
   MSG[KEYRING_WARN]="密钥环更新遇到问题，继续尝试系统更新..."
 
   MSG[STEP_REPO]="正在升级官方仓库软件包..."
   MSG[REPO_OK]="官方仓库软件包已全部升级，系统处于完整状态。"
+  MSG[REPO_OK_STALE]="已按现有数据库升级。数据库没有同步成功，可能还有更新，请稍后重新运行 sysup。"
 
   MSG[STEP_AUR]="正在升级 AUR 软件包 (%s)..."
   MSG[AUR_OK]="AUR 软件包已升级。"
@@ -206,11 +210,14 @@ else
   MSG[MIR_NO_SCRIPT]="mirror-update script not found. Skipping mirror update."
 
   MSG[STEP_SYNC]="Syncing DB & keyrings..."
+  MSG[SYNC_FAIL]="Database sync failed, so the latest packages are unknown. Upgrade with the current databases anyway?"
+  MSG[SYNC_ABORT]="Stopped. No package was upgraded. Check your network or mirrors and run sysup again."
   MSG[KEYRING_OK]="DB & keyrings synced."
   MSG[KEYRING_WARN]="Keyring issues detected, continuing with system upgrade..."
 
   MSG[STEP_REPO]="Upgrading official repo packages..."
   MSG[REPO_OK]="Official repo packages upgraded. The system is fully up to date."
+  MSG[REPO_OK_STALE]="Upgraded with the current databases. They were not synced, so more updates may exist; run sysup again later."
 
   MSG[STEP_AUR]="Upgrading AUR packages (%s)..."
   MSG[AUR_OK]="AUR packages upgraded."
@@ -395,7 +402,14 @@ sync_keyrings() {
   local sync="-Sy"
   ((MIRRORS_CHANGED)) && sync="-Syy"
 
-  if sudo pacman "$sync" --needed --noconfirm "${targets[@]}"; then
+  # 同步与安装密钥环分开：同步失败时后面的 -Su 会"无事可做"并返回成功，不能当成已升级
+  if ! sudo pacman "$sync"; then
+    printf "${H_YELLOW}${TAG_WARN}${NC} "
+    ask N "${MSG[SYNC_FAIL]}" || _error "${MSG[SYNC_ABORT]}"
+    DB_STALE=1
+  fi
+
+  if sudo pacman -S --needed --noconfirm "${targets[@]}"; then
     _success "${MSG[KEYRING_OK]}"
   else
     _warn "${MSG[KEYRING_WARN]}"
@@ -414,7 +428,11 @@ upgrade_repos() {
     printf "${H_RED}======================================================================${NC}\n\n"
     exit 1
   fi
-  _success "${MSG[REPO_OK]}"
+  if ((DB_STALE)); then
+    _warn "${MSG[REPO_OK_STALE]}"
+  else
+    _success "${MSG[REPO_OK]}"
+  fi
 }
 
 upgrade_aur() {
