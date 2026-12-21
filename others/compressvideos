@@ -39,6 +39,8 @@ if [ "$LANG_ID" = "zh" ]; then
     L_START_VAAPI="启动 VAAPI (%s) 硬件编解码 [设备: %s] (画质等级: %s/10)..."
     L_START_CPU="启动 CPU (%s) 软件编解码 (画质等级: %s/10)..."
     L_SKIP_FILE="跳过 '%s': 不是一个标准文件。"
+    L_SAME_FILE="跳过 '%s': 输出路径就是输入文件，请换一个输出路径。"
+    L_MOVE_FAIL="无法写入输出文件: %s"
     L_PROCESSING="正在处理: %s -> %s"
     L_AUDIO_OK="音频处理成功: %s"
     L_AUDIO_FAIL="音频处理失败。"
@@ -58,6 +60,7 @@ if [ "$LANG_ID" = "zh" ]; then
     L_AUTO_FAIL="自动回退失败: 所有的可用硬件/软件设备均不支持编码格式 '%s'"
     L_TASK_FAIL="任务失败: %s 无法被成功压缩。"
     L_ALL_DONE="所有列队文件处理完毕。"
+    L_SOME_FAILED="处理完毕，%d 个文件没有成功。"
     L_PAUSE="执行完毕后需按任意键退出..."
 else
     L_AVAIL_CODECS="Available video codecs (auto-detected for device %s):"
@@ -81,6 +84,8 @@ else
     L_START_VAAPI="Starting VAAPI (%s) hardware encoding [Device: %s] (Quality: %s/10)..."
     L_START_CPU="Starting CPU (%s) software encoding (Quality: %s/10)..."
     L_SKIP_FILE="Skipped '%s': Not a standard file."
+    L_SAME_FILE="Skipped '%s': The output path is the input file. Choose another output path."
+    L_MOVE_FAIL="Could not write the output file: %s"
     L_PROCESSING="Processing: %s -> %s"
     L_AUDIO_OK="Audio processing successful: %s"
     L_AUDIO_FAIL="Audio processing failed."
@@ -100,6 +105,7 @@ else
     L_AUTO_FAIL="Auto fallback failed: No available hardware/software devices support codec '%s'"
     L_TASK_FAIL="Task failed: %s could not be successfully compressed."
     L_ALL_DONE="All queued files processed."
+    L_SOME_FAILED="Finished. %d file(s) failed."
     L_PAUSE="Press any key to exit after execution..."
 fi
 
@@ -117,7 +123,8 @@ CODEC="$DEFAULT_CODEC"
 DEVICE="$DEFAULT_DEVICE"
 QUALITY="$DEFAULT_QUALITY"
 PAUSE_ON_EXIT=0
-CURRENT_OUT=""
+CURRENT_OUT=""             # 正在写入的临时文件；成功后才改名为最终输出
+FAILED=0
 FILES=()
 OUT_FILES=()
 ACTION_LIST_DEVICES=0
@@ -456,6 +463,15 @@ cleanup() {
 trap 'cleanup; exit 130' SIGINT SIGTERM SIGHUP SIGQUIT
 trap cleanup EXIT
 
+# 把写好的临时文件改名为最终输出
+finish_output() {
+    if mv -f "$CURRENT_OUT" "$1"; then
+        return 0
+    fi
+    log_err "$(printf "$L_MOVE_FAIL" "$1")"
+    return 1
+}
+
 # ==========================================
 # 编码器执行函数
 # ==========================================
@@ -507,12 +523,21 @@ run_cpu() {
             ;;
         *) vcodec="$CODEC" ;;
     esac
+
+    # 速度参数因编码器而异：只有 x264/x265 认识 -preset fast
+    local speed=()
+    case "$vcodec" in
+        libx264|libx265) speed=(-preset fast) ;;
+        libsvtav1) speed=(-preset 8) ;;
+        libaom-av1) speed=(-cpu-used 6 -row-mt 1) ;;
+        libvpx-vp9) speed=(-b:v 0 -deadline good -cpu-used 4 -row-mt 1) ;;
+    esac
     local crf_val=$(get_crf_value "$QUALITY")
     
     log_info "$(printf "$L_START_CPU" "$CODEC" "$QUALITY")"
     ffmpeg -y -i "$in" \
         -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" \
-        -c:v "$vcodec" -crf "$crf_val" -preset fast -c:a aac -b:a 128k -pix_fmt yuv420p "$out" </dev/null
+        -c:v "$vcodec" -crf "$crf_val" "${speed[@]}" -c:a aac -b:a 128k -pix_fmt yuv420p "$out" </dev/null
 }
 
 # ==========================================
@@ -523,31 +548,45 @@ for i in "${!FILES[@]}"; do
     
     if [ ! -f "$f" ]; then
         log_warn "$(printf "$L_SKIP_FILE" "$f")"
+        FAILED=$((FAILED + 1))
         continue
     fi
 
     if [ ${#OUT_FILES[@]} -gt 0 ]; then
-        CURRENT_OUT="${OUT_FILES[$i]}"
+        final_out="${OUT_FILES[$i]}"
         # 自动补全后缀名逻辑
-        if [[ "$(basename "$CURRENT_OUT")" != *.* ]]; then
-            CURRENT_OUT="${CURRENT_OUT}.mp4"
+        if [[ "$(basename "$final_out")" != *.* ]]; then
+            final_out="${final_out}.mp4"
         fi
+    elif [[ "$(basename "$f")" == ?*.* ]]; then
+        final_out="${f%.*}_compressed.mp4"
     else
-        CURRENT_OUT="${f%.*}_compressed.mp4"
+        final_out="${f}_compressed.mp4"
     fi
 
+    if [[ "$f" -ef "$final_out" ]]; then
+        log_err "$(printf "$L_SAME_FILE" "$f")"
+        FAILED=$((FAILED + 1))
+        continue
+    fi
+
+    # 先写同目录下的临时文件，成功后再改名：失败或中断时，已有的同名文件不受影响
+    out_name=$(basename "$final_out")
+    CURRENT_OUT="$(dirname "$final_out")/.${out_name%.*}.partial-$$.${out_name##*.}"
+
     echo "---------------------------------------------------"
-    log_info "$(printf "$L_PROCESSING" "$(basename "$f")" "$(basename "$CURRENT_OUT")")"
+    log_info "$(printf "$L_PROCESSING" "$(basename "$f")" "$out_name")"
     
     success=0
 
     # 0. 仅提取音频逻辑
     if is_audio_only "$CURRENT_OUT"; then
-        if run_audio_only "$f" "$CURRENT_OUT"; then
-            log_ok "$(printf "$L_AUDIO_OK" "$(basename "$CURRENT_OUT")")"
+        if run_audio_only "$f" "$CURRENT_OUT" && finish_output "$final_out"; then
+            log_ok "$(printf "$L_AUDIO_OK" "$out_name")"
         else
             log_err "$L_AUDIO_FAIL"
-            [ -f "$CURRENT_OUT" ] && rm -f "$CURRENT_OUT"
+            rm -f "$CURRENT_OUT"
+            FAILED=$((FAILED + 1))
         fi
         continue
     fi
@@ -556,12 +595,12 @@ for i in "${!FILES[@]}"; do
     if [ "$DEVICE" = "auto" ] || [ "$DEVICE" = "nvidia" ]; then
         if is_codec_supported "nvidia" "$CODEC"; then
             if command -v nvidia-smi >/dev/null 2>&1 || ls /dev/nvidia* >/dev/null 2>&1; then
-                if run_nvenc "$f" "$CURRENT_OUT"; then
-                    log_ok "$(printf "$L_NVENC_OK" "$(basename "$CURRENT_OUT")")"
+                if run_nvenc "$f" "$CURRENT_OUT" && finish_output "$final_out"; then
+                    log_ok "$(printf "$L_NVENC_OK" "$out_name")"
                     success=1
                 else
                     log_warn "$L_NVENC_FAIL"
-                    [ -f "$CURRENT_OUT" ] && rm -f "$CURRENT_OUT"
+                    rm -f "$CURRENT_OUT"
                 fi
             else
                 if [ "$DEVICE" = "nvidia" ]; then
@@ -583,12 +622,12 @@ for i in "${!FILES[@]}"; do
             actual_vaapi_dev=$(get_drm_device "$DEVICE")
             
             if [ -n "$actual_vaapi_dev" ] && [ -e "$actual_vaapi_dev" ]; then
-                if run_vaapi "$f" "$CURRENT_OUT" "$actual_vaapi_dev"; then
-                    log_ok "$(printf "$L_VAAPI_OK" "$(basename "$CURRENT_OUT")")"
+                if run_vaapi "$f" "$CURRENT_OUT" "$actual_vaapi_dev" && finish_output "$final_out"; then
+                    log_ok "$(printf "$L_VAAPI_OK" "$out_name")"
                     success=1
                 else
                     log_warn "$L_VAAPI_FAIL"
-                    [ -f "$CURRENT_OUT" ] && rm -f "$CURRENT_OUT"
+                    rm -f "$CURRENT_OUT"
                 fi
             else
                 if [ "$DEVICE" != "auto" ]; then
@@ -607,12 +646,12 @@ for i in "${!FILES[@]}"; do
     # 3. 尝试 CPU
     if [ $success -eq 0 ] && { [ "$DEVICE" = "auto" ] || [ "$DEVICE" = "cpu" ]; }; then
         if is_codec_supported "cpu" "$CODEC"; then
-            if run_cpu "$f" "$CURRENT_OUT"; then
-                log_ok "$(printf "$L_CPU_OK" "$(basename "$CURRENT_OUT")")"
+            if run_cpu "$f" "$CURRENT_OUT" && finish_output "$final_out"; then
+                log_ok "$(printf "$L_CPU_OK" "$out_name")"
                 success=1
             else
                 log_err "$L_CPU_FAIL"
-                [ -f "$CURRENT_OUT" ] && rm -f "$CURRENT_OUT"
+                rm -f "$CURRENT_OUT"
             fi
         else
             if [ "$DEVICE" = "cpu" ]; then
@@ -625,12 +664,17 @@ for i in "${!FILES[@]}"; do
 
     if [ $success -eq 0 ]; then
         log_err "$(printf "$L_TASK_FAIL" "$(basename "$f")")"
+        FAILED=$((FAILED + 1))
     fi
 done
 
 CURRENT_OUT=""
 echo "---------------------------------------------------"
-log_ok "$L_ALL_DONE"
+if [ "$FAILED" -eq 0 ]; then
+    log_ok "$L_ALL_DONE"
+else
+    log_err "$(printf "$L_SOME_FAILED" "$FAILED")"
+fi
 
 # ==========================================
 # 退出暂停逻辑
@@ -639,3 +683,5 @@ if [ "$PAUSE_ON_EXIT" -eq 1 ]; then
     read -n 1 -s -r -p "$L_PAUSE"
     echo ""
 fi
+
+[ "$FAILED" -eq 0 ]
