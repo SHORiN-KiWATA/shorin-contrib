@@ -27,6 +27,8 @@ if [[ "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" =~ zh_CN ]]; then
     MSG_ERR_NOCONF="错误: 未检测到任何 snapper 配置或普通用户权限不足，尝试提取失败。"
     MSG_ERR_MATCH="错误: 在配置 [%s] 中未找到匹配的快照 (描述: %s)。\n"
     MSG_ERR_BA="错误: 未在 btrfs-assistant 中匹配到对应的回档序号。\n"
+    MSG_ERR_PAIR="错误: 配置 [%s] 中没有与所选快照 (%s) 同一时间创建的快照，无法一起恢复。未做任何改动，可以改为只恢复 [%s]。\n"
+    MSG_ERR_RESTORE="错误: 恢复配置 [%s] 的快照 #%s 失败，系统不会自动重启。已设定恢复的配置: %s\n"
     
     MSG_CANCEL="操作已取消。"
     MSG_UNKNOWN_OPT="未知选项: %s\n"
@@ -54,7 +56,7 @@ if [[ "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" =~ zh_CN ]]; then
     MSG_PROMPT="请输入序号: "
     MSG_INVALID="无效的选择，请重新输入。"
     MSG_UNKNOWN_CHOICE="无法识别的配置或选择: %s\n"
-    MSG_RESTORE_DOING=">>> 正在静默执行回档项 ID: %s ...\n"
+    MSG_RESTORE_DOING=">>> 正在恢复 [%s] 的快照 #%s ...\n"
     
     MSG_NOTIFY_SUCC_TITLE="回档设定成功"
     MSG_NOTIFY_SUCC_BODY="快照恢复任务已下发。\n系统即将自动重启..."
@@ -77,6 +79,8 @@ else
     MSG_ERR_NOCONF="Error: No snapper configs detected or user permission denied."
     MSG_ERR_MATCH="Error: No matching snapshot found in config [%s] (Desc: %s).\n"
     MSG_ERR_BA="Error: Could not match restore ID in btrfs-assistant.\n"
+    MSG_ERR_PAIR="Error: Config [%s] has no snapshot taken at the same time as the selected one (%s), so they cannot be restored together. Nothing was changed; you can restore only [%s] instead.\n"
+    MSG_ERR_RESTORE="Error: Restoring config [%s] snapshot #%s failed. The system will not reboot. Configs already set to restore: %s\n"
     
     MSG_CANCEL="Operation cancelled."
     MSG_UNKNOWN_OPT="Unknown option: %s\n"
@@ -104,7 +108,7 @@ else
     MSG_PROMPT="Enter number: "
     MSG_INVALID="Invalid selection, please try again."
     MSG_UNKNOWN_CHOICE="Unrecognized config or choice: %s\n"
-    MSG_RESTORE_DOING=">>> Executing restore ID: %s silently...\n"
+    MSG_RESTORE_DOING=">>> Restoring [%s] snapshot #%s ...\n"
     
     MSG_NOTIFY_SUCC_TITLE="Restore Configured"
     MSG_NOTIFY_SUCC_BODY="Snapshot restore task is scheduled.\nSystem will reboot automatically..."
@@ -212,6 +216,8 @@ OPT_NOCONFIRM=0
 OPT_LIST=0
 OPT_LIST_ALL=0
 OPT_LIST_CONFIGS=0
+OPT_RESTORE=()              # 内部参数 --restore <配置>=<ID>：提权后重新执行自身时传入已选定的快照
+ORIG_ARGS=("$@")            # 解析会消耗 $@，提权重新执行时用这份原始参数
 
 while [[ $# -gt 0 ]]; do
     case "${1:-}" in
@@ -225,6 +231,9 @@ while [[ $# -gt 0 ]]; do
         -d|--description)
             if [[ $# -lt 2 ]]; then notify_err "$MSG_NEEDS_ARG" "$1"; exit 1; fi
             OPT_DESC="$2"; shift 2 ;;
+        --restore)
+            if [[ $# -lt 2 ]]; then notify_err "$MSG_NEEDS_ARG" "$1"; exit 1; fi
+            OPT_RESTORE+=("$2"); shift 2 ;;
         -x|--debug) shift 1 ;; 
         -h|--help) shift 1 ;;  
         *) notify_err "$MSG_UNKNOWN_OPT" "${1:-}"; exit 1 ;;
@@ -260,7 +269,7 @@ fi
 
 # 如果普通用户甚至没有权限读取 configs，强制提权以保证可用性
 if ! snapper list-configs >/dev/null 2>&1; then
-    require_root "$@"
+    require_root "${ORIG_ARGS[@]}"
 fi
 
 while IFS= read -r line; do
@@ -276,6 +285,12 @@ if [[ $CONFIG_COUNT -eq 0 ]]; then
     notify_err "$MSG_ERR_NOCONF"; exit 1
 fi
 
+# 菜单和默认描述以 root 配置为准；没有 root 时取第一个
+PRIMARY_CONF="root"
+if [[ -z "${CONFIG_MAP["root"]:-}" ]]; then
+    for PRIMARY_CONF in "${!CONFIG_MAP[@]}"; do break; done
+fi
+
 if [[ $OPT_LIST_CONFIGS -eq 1 ]]; then
     echo "$MSG_LIST_CONF"
     for conf in "${!CONFIG_MAP[@]}"; do
@@ -288,7 +303,7 @@ fi
 SOURCE_LINE=$(findmnt -n -o SOURCE / || true)
 if [[ "$SOURCE_LINE" == *".snapshots"* ]]; then
     IS_SNAPSHOT_BOOT=1
-    require_root "$@"
+    require_root "${ORIG_ARGS[@]}"
     
     DEVICE=$(echo "$SOURCE_LINE" | cut -d'[' -f1)
     SUBVOL_PATH=$(echo "$SOURCE_LINE" | cut -d'[' -f2 | cut -d']' -f1)
@@ -302,34 +317,38 @@ fi
 # ==========================================
 # 工具函数
 # ==========================================
-get_snapper_list_output() {
+# 列出一个配置的快照，每行 "ID<TAB>时间<TAB>描述"，按 ID 递增，不含 0 号 (当前系统)。
+# 使用 CSV 并指定列名：表格输出的列数会随 btrfs 配额变化，表头随语言变化。
+snapshot_rows() {
     local conf="$1"
     local subvol="${CONFIG_MAP[$conf]:-}"
+    local target=(-c "$conf")
     if [[ "$IS_SNAPSHOT_BOOT" == 1 && "$subvol" == "/" ]]; then
-        snapper --no-dbus --root "$MOUNT_DIR" list || true
-    else
-        snapper -c "$conf" list || true
+        target=(--no-dbus --root "$MOUNT_DIR")
     fi
+    { snapper --csvout --separator $'\t' "${target[@]}" list --columns number,date,description || true; } | awk -F'\t' '
+        NR > 1 && $1 + 0 > 0 {
+            desc = $3
+            if (desc ~ /^".*"$/) { desc = substr(desc, 2, length(desc) - 2); gsub(/""/, "\"", desc) }
+            printf "%d\t%s\t%s\n", $1, $2, desc
+        }' | sort -n
 }
 
 list_snapshot_descriptions() {
     local show_all="$1"
-    local descs_raw=()
     local configs_to_list=()
     
+    # 未指定 -c 时，默认只显示 root (若存在)
     if [[ -n "$OPT_CONFIG" ]]; then
         if [[ -n "${CONFIG_MAP[$OPT_CONFIG]:-}" ]]; then
             configs_to_list=("$OPT_CONFIG")
         else
             notify_err "$MSG_UNKNOWN_CHOICE" "$OPT_CONFIG"; exit 1
         fi
+    elif [[ -n "${CONFIG_MAP["root"]:-}" ]]; then
+        configs_to_list=("root")
     else
-        # 限定未指定 -c 时，默认只显示 root (若存在)
-        if [[ -n "${CONFIG_MAP["root"]:-}" ]]; then
-            configs_to_list=("root")
-        else
-            configs_to_list=("${!CONFIG_MAP[@]}")
-        fi
+        configs_to_list=("${!CONFIG_MAP[@]}")
     fi
     
     if [[ "$show_all" == 1 ]]; then
@@ -338,35 +357,21 @@ list_snapshot_descriptions() {
         echo "$MSG_LIST_CUSTOM"
     fi
     
+    local found=0 conf sid date desc
     for conf in "${configs_to_list[@]}"; do
-        local list_out
-        list_out=$(get_snapper_list_output "$conf")
-
-        while IFS='|' read -r sid date desc; do
-            desc="${desc#"${desc%%[![:space:]]*}"}"; desc="${desc%"${desc##*[![:space:]]}"}"
-            date="${date#"${date%%[![:space:]]*}"}"; date="${date%"${date##*[![:space:]]}"}"
-            sid="${sid#"${sid%%[![:space:]]*}"}"; sid="${sid%"${sid##*[![:space:]]}"}"
-
-            if [[ -z "$desc" || "$desc" == "Description" || "$desc" == "描述" || "$desc" == "current" ]]; then
-                continue
-            fi
+        while IFS=$'\t' read -r sid date desc; do
+            [[ -n "$desc" ]] || continue
             if [[ "$show_all" == 0 ]]; then
                 if [[ "$desc" == "quicksave" || "$desc" == "timeline" || "$desc" == "Manual Snapshot" ]]; then
                     continue
                 fi
             fi
-            descs_raw+=("$desc|$conf|$sid|$date")
-        done < <(echo "$list_out" | awk -F' *[|│] *' 'NR>2 {print $1 "|" $4 "|" $7}')
+            printf "$MSG_LIST_FMT" "$desc" "$conf" "$sid" "$date"
+            found=1
+        done < <(snapshot_rows "$conf")
     done
     
-    if [[ ${#descs_raw[@]} -gt 0 ]]; then
-        # 【核心修复项】: 移除 -k1,1 按描述排序，改为按配置名分组，然后严格按时间线(ID)递增排序
-        readarray -t sorted_descs < <(printf "%s\n" "${descs_raw[@]}" | sort -t'|' -k2,2 -k3,3n)
-        for entry in "${sorted_descs[@]}"; do
-            IFS='|' read -r desc conf sid date <<< "$entry"
-            printf "$MSG_LIST_FMT" "$desc" "$conf" "$sid" "$date"
-        done
-    else
+    if [[ $found -eq 0 ]]; then
         echo "  $MSG_LIST_EMPTY"
     fi
 }
@@ -374,14 +379,19 @@ list_snapshot_descriptions() {
 if [[ $OPT_LIST -eq 1 ]]; then list_snapshot_descriptions 0; exit 0; fi
 if [[ $OPT_LIST_ALL -eq 1 ]]; then list_snapshot_descriptions 1; exit 0; fi
 
+# 在配置中取指定描述的最新快照，输出 ID；没有则输出为空
+latest_id_by_desc() {
+    snapshot_rows "$1" | awk -F'\t' -v d="$2" '$3 == d { id = $1 } END { if (id) print id }'
+}
+
 TARGET_DESC=""
 if [[ -n "$OPT_DESC" ]]; then
     TARGET_DESC="$OPT_DESC"
 else
+    probe_conf="$PRIMARY_CONF"
+    if [[ -n "$OPT_CONFIG" && -n "${CONFIG_MAP[$OPT_CONFIG]:-}" ]]; then probe_conf="$OPT_CONFIG"; fi
     for test_desc in "${FALLBACK_DESCS[@]}"; do
-        test_conf=$(echo "${!CONFIG_MAP[@]}" | awk '{print $1}' || true)
-        test_out=$(get_snapper_list_output "$test_conf")
-        if echo "$test_out" | awk -F' *[|│] *' -v d="$test_desc" 'NR>2 && $7 == d {found=1} END {exit !found}'; then
+        if [[ -n "$(latest_id_by_desc "$probe_conf" "$test_desc")" ]]; then
             TARGET_DESC="$test_desc"
             break
         fi
@@ -389,10 +399,25 @@ else
 fi
 [[ -z "$TARGET_DESC" ]] && TARGET_DESC="quicksave"
 
-get_snap_id_by_desc() {
-    local conf="$1"; local desc="$2"; local list_out
-    list_out=$(get_snapper_list_output "$conf")
-    echo "$list_out" | awk -F' *[|│] *' -v d="$desc" 'NR>2 && $7 == d {print $1}' | tail -n 1 || true
+# 菜单里选中的具体快照 (属于 PRIMARY_CONF)；为空表示按描述取最新
+PICKED_ID=""
+PICKED_DATE=""
+
+# 同一次存档会依次给每个配置各建一个快照，时间差超过这个秒数就不算同一次
+PAIR_MAX_SECONDS=600
+
+# 与选中快照对应的另一个配置的快照：描述相同、时间最接近，且在 PAIR_MAX_SECONDS 以内
+paired_id() {
+    local conf="$1" want sid date desc ts diff best="" best_diff=$((PAIR_MAX_SECONDS + 1))
+    want=$(date -d "$PICKED_DATE" +%s) || return 0
+    while IFS=$'\t' read -r sid date desc; do
+        [[ "$desc" == "$TARGET_DESC" ]] || continue
+        ts=$(date -d "$date" +%s 2>/dev/null) || continue
+        diff=$((ts - want))
+        diff=${diff#-}
+        if ((diff < best_diff)); then best_diff=$diff; best=$sid; fi
+    done < <(snapshot_rows "$conf")
+    printf '%s' "$best"
 }
 
 select_menu_choice() {
@@ -448,42 +473,22 @@ select_menu_choice() {
 }
 
 choose_restore_snapshot() {
-    local descs_raw=()
     local snapshot_menu_opts=()
     local snapshot_choice=""
-    local entry desc conf sid date label list_out
-    local sorted_descs=()
-    local -A snapshot_choice_map
+    local sid date desc label
+    local -A choice_row
 
-    if [[ -n "${CONFIG_MAP["root"]:-}" ]]; then
-        conf="root"
-    else
-        for conf in "${!CONFIG_MAP[@]}"; do break; done
-    fi
+    while IFS=$'\t' read -r sid date desc; do
+        [[ -n "$desc" ]] || continue
+        label=$(printf "$MSG_SELECT_FMT" "$desc" "$sid" "$date")
+        snapshot_menu_opts=("$label" "${snapshot_menu_opts[@]}")      # 最新的排在最前
+        choice_row["$label"]="$sid"$'\t'"$date"$'\t'"$desc"
+    done < <(snapshot_rows "$PRIMARY_CONF")
 
-    list_out=$(get_snapper_list_output "$conf")
-    while IFS='|' read -r sid date desc; do
-        desc="${desc#"${desc%%[![:space:]]*}"}"; desc="${desc%"${desc##*[![:space:]]}"}"
-        date="${date#"${date%%[![:space:]]*}"}"; date="${date%"${date##*[![:space:]]}"}"
-        sid="${sid#"${sid%%[![:space:]]*}"}"; sid="${sid%"${sid##*[![:space:]]}"}"
-        if [[ -z "$desc" || "$desc" == "Description" || "$desc" == "描述" || "$desc" == "current" ]]; then
-            continue
-        fi
-        descs_raw+=("$desc|$sid|$date")
-    done < <(echo "$list_out" | awk -F' *[|│] *' 'NR>2 {print $1 "|" $4 "|" $7}')
-
-    if [[ ${#descs_raw[@]} -eq 0 ]]; then
+    if [[ ${#snapshot_menu_opts[@]} -eq 0 ]]; then
         notify_err "$MSG_SELECT_EMPTY"
         return 1
     fi
-
-    readarray -t sorted_descs < <(printf "%s\n" "${descs_raw[@]}" | sort -t'|' -k2,2nr)
-    for entry in "${sorted_descs[@]}"; do
-        IFS='|' read -r desc sid date <<< "$entry"
-        label=$(printf "$MSG_SELECT_FMT" "$desc" "$sid" "$date")
-        snapshot_menu_opts+=("$label")
-        snapshot_choice_map["$label"]="$desc"
-    done
     snapshot_menu_opts+=("$MSG_SELECT_BACK")
 
     select_menu_choice snapshot_choice "$MSG_SELECT_TITLE" 1 "${snapshot_menu_opts[@]}"
@@ -491,13 +496,12 @@ choose_restore_snapshot() {
         return 1
     fi
 
-    if [[ -n "${snapshot_choice_map[$snapshot_choice]:-}" ]]; then
-        OPT_DESC="${snapshot_choice_map[$snapshot_choice]}"
-        TARGET_DESC="$OPT_DESC"
-    else
+    if [[ -z "${choice_row[$snapshot_choice]:-}" ]]; then
         notify_err "$MSG_UNKNOWN_CHOICE" "$snapshot_choice"
         return 1
     fi
+    IFS=$'\t' read -r PICKED_ID PICKED_DATE TARGET_DESC <<< "${choice_row[$snapshot_choice]}"
+    OPT_DESC="$TARGET_DESC"
 }
 
 get_btrfs_subvol_name() {
@@ -528,42 +532,60 @@ execute_restore() {
         exit 0
     fi
 
-    # 拦截提权点：如果仍是普通用户，携带决定好的目标参数重新唤醒自身 (此时触发密码)
-    if [[ $EUID -ne 0 ]]; then
-        local new_args=("-n" "-c" "$selected_action")
-        [[ -n "$TARGET_DESC" ]] && new_args+=("-d" "$TARGET_DESC")
-        [[ $OPT_DEBUG -eq 1 ]] && new_args+=("-x")
-        require_root "${new_args[@]}"
+    # 先确定每个配置要恢复哪个快照。提权后重新执行时直接用传入的结果，不再重新挑选
+    local targets=("${OPT_RESTORE[@]}")
+    if [[ ${#targets[@]} -eq 0 ]]; then
+        local configs_to_restore=()
+        if [[ "$selected_action" == "all" ]]; then
+            configs_to_restore=("${!CONFIG_MAP[@]}")
+        else
+            if [[ -z "${CONFIG_MAP[$selected_action]:-}" ]]; then
+                notify_err "$MSG_UNKNOWN_CHOICE" "$selected_action"
+                exit 1
+            fi
+            configs_to_restore=("$selected_action")
+        fi
+
+        for conf in "${configs_to_restore[@]}"; do
+            local snap_id=""
+            if [[ -n "$PICKED_ID" ]]; then
+                if [[ "$conf" == "$PRIMARY_CONF" ]]; then
+                    snap_id="$PICKED_ID"
+                else
+                    snap_id=$(paired_id "$conf")
+                    if [[ -z "$snap_id" ]]; then
+                        notify_err "$MSG_ERR_PAIR" "$conf" "#$PICKED_ID $PICKED_DATE" "$PRIMARY_CONF"
+                        exit 1
+                    fi
+                fi
+            else
+                snap_id=$(latest_id_by_desc "$conf" "$TARGET_DESC")
+            fi
+
+            if [[ -z "$snap_id" ]]; then
+                notify_err "$MSG_ERR_MATCH" "$conf" "$TARGET_DESC"
+                exit 1
+            fi
+            targets+=("$conf=$snap_id")
+        done
     fi
 
-    local configs_to_restore=()
-    if [[ "$selected_action" == "all" ]]; then
-        configs_to_restore=("${!CONFIG_MAP[@]}")
-    else
-        if [[ -z "${CONFIG_MAP[$selected_action]:-}" ]]; then
-            notify_err "$MSG_UNKNOWN_CHOICE" "$selected_action"
-            exit 1
-        fi
-        configs_to_restore=("$selected_action")
+    # 拦截提权点：如果仍是普通用户，携带已选定的快照重新唤醒自身 (此时触发密码)
+    if [[ $EUID -ne 0 ]]; then
+        local new_args=("-n") target
+        for target in "${targets[@]}"; do new_args+=("--restore" "$target"); done
+        [[ $OPT_DEBUG -eq 1 ]] && new_args+=("-x")
+        require_root "${new_args[@]}"
     fi
 
     # 预加载列表以减少进程呼叫开销
     local ba_list_output=$(btrfs-assistant -l || true)
     local restore_ba_ids=()
 
-    for conf in "${configs_to_restore[@]}"; do
-        local snap_id=""
-        if [[ -n "$OPT_DESC" ]]; then
-            snap_id=$(get_snap_id_by_desc "$conf" "$OPT_DESC")
-        else
-            for d in "${FALLBACK_DESCS[@]}"; do
-                snap_id=$(get_snap_id_by_desc "$conf" "$d")
-                [[ -n "$snap_id" ]] && break
-            done
-        fi
-
-        if [[ -z "$snap_id" ]]; then
-            notify_err "$MSG_ERR_MATCH" "$conf" "${OPT_DESC:-Fallback序列}"
+    for target in "${targets[@]}"; do
+        local conf="${target%=*}" snap_id="${target##*=}"
+        if [[ -z "${CONFIG_MAP[$conf]:-}" ]]; then
+            notify_err "$MSG_UNKNOWN_CHOICE" "$conf"
             exit 1
         fi
 
@@ -579,9 +601,16 @@ execute_restore() {
         restore_ba_ids+=("$ba_id")
     done
 
-    for ba_id in "${restore_ba_ids[@]}"; do
-        printf "$MSG_RESTORE_DOING" "$ba_id"
-        env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_RUNTIME_DIR btrfs-assistant -r "$ba_id"
+    local done_confs=""
+    for i in "${!restore_ba_ids[@]}"; do
+        conf="${targets[$i]%=*}"
+        snap_id="${targets[$i]##*=}"
+        printf "$MSG_RESTORE_DOING" "$conf" "$snap_id"
+        if ! env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_RUNTIME_DIR btrfs-assistant -r "${restore_ba_ids[$i]}"; then
+            notify_err "$MSG_ERR_RESTORE" "$conf" "$snap_id" "${done_confs:--}"
+            exit 1
+        fi
+        done_confs+="${done_confs:+ }$conf"
     done
     
     notify_ok "======================================\n$MSG_NOTIFY_SUCC_BODY\n======================================"
@@ -605,7 +634,7 @@ declare -A CHOICE_MAP
 
 while true; do
     MENU_TITLE="$MSG_TITLE"
-    [[ -n "$TARGET_DESC" ]] && MENU_TITLE="$MSG_TITLE [$TARGET_DESC]"
+    [[ -n "$TARGET_DESC" ]] && MENU_TITLE="$MSG_TITLE [$TARGET_DESC${PICKED_ID:+ #$PICKED_ID $PICKED_DATE}]"
 
     CHOICE_MAP=()
     MENU_OPTS=("$MSG_OPT_BOTH")
