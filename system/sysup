@@ -254,17 +254,15 @@ STEP_TOTAL=${#INTRO_STEPS[@]}
 STEP_NUM=0
 _step() { STEP_NUM=$((STEP_NUM + 1)); _log "[%d/%d] ${1}" "$STEP_NUM" "$STEP_TOTAL" "${@:2}"; }
 
-# ask <Y|N> <message>：返回 0 表示"是"。输入读取失败 (EOF / 非终端) 一律视为"否"。
+# 默认为"是"。输入读取失败 (EOF / 非终端) 一律视为"否"。
 ask() {
-  local default=$1 msg=$2 hint answer
-  [[ "$default" == "Y" ]] && hint="[Y/n]" || hint="[y/N]"
-  printf "%s %s " "$msg" "$hint"
+  local answer
+  printf "%s [Y/n] " "$1"
   if ! read -r answer; then
     printf "\n"
     return 1
   fi
-  answer=${answer:-$default}
-  [[ "$answer" =~ ^[Yy] ]]
+  [[ -z "$answer" || "$answer" =~ ^[Yy] ]]
 }
 
 # ===============================================================
@@ -328,7 +326,7 @@ take_snapshot() {
   _log "${MSG[SNAP]}"
   if ! quicksave -d quicksave-sysup; then
     printf "${H_YELLOW}${TAG_WARN}${NC} "
-    ask N "${MSG[SNAP_FAIL]}" || { _log "${MSG[EXIT]}"; exit 1; }
+    ask "${MSG[SNAP_FAIL]}" || { _log "${MSG[EXIT]}"; exit 1; }
   fi
 }
 
@@ -373,7 +371,7 @@ check_mirror_age() {
 
   printf "${H_YELLOW}${TAG_WARN}${NC} "
   # shellcheck disable=SC2059
-  if ! ask Y "$(printf "${MSG[MIR_OLD]}" "$days_old" "$MIRROR_MAX_DAYS")"; then
+  if ! ask "$(printf "${MSG[MIR_OLD]}" "$days_old" "$MIRROR_MAX_DAYS")"; then
     _log "${MSG[MIR_SKIP]}"
     return
   fi
@@ -405,7 +403,7 @@ sync_keyrings() {
   # 同步与安装密钥环分开：同步失败时后面的 -Su 会"无事可做"并返回成功，不能当成已升级
   if ! sudo pacman "$sync"; then
     printf "${H_YELLOW}${TAG_WARN}${NC} "
-    ask N "${MSG[SYNC_FAIL]}" || _error "${MSG[SYNC_ABORT]}"
+    ask "${MSG[SYNC_FAIL]}" || _error "${MSG[SYNC_ABORT]}"
     DB_STALE=1
   fi
 
@@ -556,7 +554,7 @@ _log "${MSG[FETCHING]}"
 if curl -fsSL --connect-timeout 15 --max-time 30 -A "Mozilla/5.0" "$NEWS_URL" |
   python -c "$NEWS_PARSER" "$COUNT_LIMIT" "${MSG[NEWS_HEADER]}"; then
   printf "\n"
-  if ask Y "${MSG[CONFIRM]}"; then
+  if ask "${MSG[CONFIRM]}"; then
     perform_update
   else
     _warn "${MSG[CANCEL]}"
@@ -564,7 +562,7 @@ if curl -fsSL --connect-timeout 15 --max-time 30 -A "Mozilla/5.0" "$NEWS_URL" |
 else
   printf "\n"
   _warn "${MSG[ERR_FETCH]}"
-  if ask N "${MSG[FORCE_ASK]}"; then
+  if ask "${MSG[FORCE_ASK]}"; then
     _warn "${MSG[FORCING]}"
     perform_update
   else
