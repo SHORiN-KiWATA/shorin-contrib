@@ -142,7 +142,7 @@ if [[ "$UI_LANG" == "zh" ]]; then
 
   MSG[STEP_AUR]="正在升级 AUR 软件包 (%s)..."
   MSG[AUR_OK]="AUR 软件包已升级。"
-  MSG[AUR_NONE]="未找到 AUR 助手 (paru 或 yay)，跳过。"
+  MSG[AUR_NONE]="未找到 AUR 助手 (paru、yay 或 pac)，跳过。"
   MSG[AUR_FAIL]="AUR 软件包升级失败或被取消。官方仓库已完成升级，系统本身是完整的。"
   MSG[AUR_RETRY]="排查问题后可单独重试：%s"
 
@@ -221,7 +221,7 @@ else
 
   MSG[STEP_AUR]="Upgrading AUR packages (%s)..."
   MSG[AUR_OK]="AUR packages upgraded."
-  MSG[AUR_NONE]="No AUR helper found (paru or yay). Skipping."
+  MSG[AUR_NONE]="No AUR helper found (paru, yay or pac). Skipping."
   MSG[AUR_FAIL]="AUR upgrade failed or was cancelled. Official repos are upgraded; the system itself is consistent."
   MSG[AUR_RETRY]="Retry later with: %s"
 
@@ -305,15 +305,22 @@ trap 'kill $SUDO_PID 2>/dev/null || true' EXIT
 
 # ------------------------------
 # 7. Detect AUR Helper (optional)
+#    优先使用 paru / yay，都没有时用 shorin-pac 自带的 pac。
+#    pac -u 会先运行一次 pacman -Syu：上一步刚升级过，这里通常无事可做
 # ------------------------------
 AUR_HELPER=""
 AUR_ARGS=()
+AUR_RETRY_ARGS="-Sua"
 if command -v paru >/dev/null 2>&1; then
   AUR_HELPER="paru"
   AUR_ARGS=(-Sua --skipreview)
 elif command -v yay >/dev/null 2>&1; then
   AUR_HELPER="yay"
   AUR_ARGS=(-Sua --answeredit None)
+elif command -v pac >/dev/null 2>&1; then
+  AUR_HELPER="pac"
+  AUR_ARGS=(-u)
+  AUR_RETRY_ARGS="-u"
 fi
 
 # ------------------------------
@@ -445,7 +452,7 @@ upgrade_aur() {
     _success "${MSG[AUR_OK]}"
   else
     _warn "${MSG[AUR_FAIL]}"
-    _warn "${MSG[AUR_RETRY]}" "$AUR_HELPER -Sua"
+    _warn "${MSG[AUR_RETRY]}" "$AUR_HELPER $AUR_RETRY_ARGS"
   fi
 }
 
