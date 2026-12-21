@@ -141,9 +141,15 @@ main() {
         clear
         echo -e "${C_CYAN}正在启动系统更新 (shorin sysup)...${C_RESET}\n"
         
-        shorin sysup 
+        # 失败时不能直接退出：窗口会跟着关闭，sysup 的警告就看不到了
+        local status=0
+        shorin sysup || status=$?
         
-        echo -e "\n${C_PRIMARY}更新流程结束${C_RESET}"
+        if (( status == 0 )); then
+            echo -e "\n${C_PRIMARY}更新流程结束${C_RESET}"
+        else
+            echo -e "\n${C_TERTIARY}更新没有完成 (退出码 ${status})，请查看上面的提示${C_RESET}"
+        fi
 
         # === 智能终端暂停逻辑 ===
         local parent_cmd
@@ -151,8 +157,9 @@ main() {
         
         if ! [[ "$parent_cmd" =~ ^(bash|zsh|fish|tcsh|tmux|screen)$ ]]; then
             echo -e "${C_TERTIARY}按任意键关闭窗口...${C_RESET}"
-            read -n 1 -s
+            read -n 1 -s || true
         fi
+        exit "$status"
     fi
 }
 
