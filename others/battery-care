@@ -4,10 +4,11 @@
 
 set -u
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 APP_NAME="battery-care"
 SYSFS_ROOT="${SYSFS_ROOT:-}"
 DRY_RUN=0
+START_OPTIONAL=0
 
 declare -a BACKEND LABEL MODE START_PATH STOP_PATH VALUE_PATH CHARGE_TYPE_PATH CHARGE_TYPES_PATH
 
@@ -24,7 +25,7 @@ Usage:
 
 Commands:
   status    show health, charge, limit, backend, and path
-  limit N   set stop limit; numeric backends use start=N-5
+  limit N   set stop limit; also sets start=N-5 where a start threshold exists
   set       set --start N and/or --stop N
   reset     restore full charge
   doctor    detailed diagnostics
@@ -141,8 +142,9 @@ is_int_0_100() {
   [[ "$value" =~ ^[0-9]+$ ]] && (( value >= 0 && value <= 100 ))
 }
 
+# The kernel marks the active entry of charge_types with brackets: "Fast [Standard] Long_Life"
 contains_word() {
-  local list="$1"
+  local list="${1//[\[\]]/}"
   local needle="$2"
   local word
   for word in $list; do
@@ -462,7 +464,8 @@ write_value() {
 
   if [[ -n "$expected" && -r "$path" ]]; then
     after="$(one_line "$(<"$path")")"
-    if [[ "$after" != "$expected" ]]; then
+    # charge_type reads back "Long Life" where charge_types spells it "Long_Life"
+    if [[ "${after// /_}" != "${expected// /_}" ]]; then
       die "write verification failed for $path: expected '$expected', read '$after'"
     fi
   fi
@@ -489,6 +492,10 @@ set_numeric_backend() {
   local epath="${STOP_PATH[$idx]}"
   local current_start current_stop
 
+  # limit/reset only suggest a start value; many laptops have a stop threshold alone
+  if [[ -n "$start" && ! -e "$spath" ]] && (( START_OPTIONAL )); then
+    start=""
+  fi
   [[ -n "$start" && -e "$spath" ]] || [[ -z "$start" ]] || die "${LABEL[$idx]} does not support a start threshold"
   [[ -n "$stop" && -e "$epath" ]] || [[ -z "$stop" ]] || die "${LABEL[$idx]} does not support a stop threshold"
 
@@ -629,6 +636,7 @@ cmd_limit() {
   local stop="$1"
   local start
   is_int_0_100 "$stop" || die "limit must be an integer from 0 to 100"
+  START_OPTIONAL=1
   if (( stop >= 100 )); then
     apply_thresholds "0" "100"
   else
@@ -639,6 +647,7 @@ cmd_limit() {
 }
 
 cmd_reset() {
+  START_OPTIONAL=1
   apply_thresholds "0" "100"
 
   local type idx ctype ctypes supported
