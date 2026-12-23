@@ -216,7 +216,10 @@ if [[ $FZF_EXIT -eq 0 ]] && [[ -s "$TARGET_FILE" ]]; then
         echo -e "\033[31;1m${MSG[WARN_DEP]}\033[0m"
         echo "----------------------------------------"
 
+        # 换回用户的语言。它不是 UTF-8 时用 C.UTF-8：否则 pacman 遇到第一个中文文件名就停止解压，
+        # 后面的文件都没有，却返回 0
+        [[ "$(LC_ALL="$ORIGINAL_LANG" locale charmap 2>/dev/null)" == UTF-8 ]] || ORIGINAL_LANG=C.UTF-8
         # downgrade 本身会在执行 pacman -U 时自动请求 sudo 权限
-        sudo downgrade "${PACKAGES[@]}"
+        LC_ALL="$ORIGINAL_LANG" sudo downgrade "${PACKAGES[@]}"
     fi
 fi
