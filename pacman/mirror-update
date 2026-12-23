@@ -15,7 +15,9 @@
 #   In mainland China it first offers MirrorZ (教育网联合镜像,
 #   mirrors.cernet.edu.cn): a redirector that sends every request to a suitable
 #   mirror, so that mirrorlist never needs updating and is left alone later.
-#   There is no fallback: a missing reflector, an unknown location, a network
+#   The last lines of the new mirrorlist are fallbacks for pacman: USTC and TUNA
+#   after MirrorZ, the official mirror after the ranked ones.
+#   The script itself has no fallback: a missing reflector, an unknown location, a network
 #   error, an unknown country or an empty result ends the script with exit 1.
 #
 # 功能说明:
@@ -25,7 +27,9 @@
 #   失败或 Ctrl+C 时镜像源保持原样。原镜像源备份在 ~/.cache/mirror-update/mirrorlist.bak。
 #   在中国大陆会先询问是否使用教育网联合镜像 (mirrors.cernet.edu.cn)：它把每个请求
 #   转到合适的镜像，镜像源写一次即可，以后运行本脚本会直接跳过。
-#   没有回退：缺少 reflector、无法定位、网络错误、国家无效或结果为空时直接以 1 退出。
+#   新镜像源的最后几行给 pacman 作备用：教育网联合镜像后面是中科大和清华，测速选出的
+#   镜像后面是官方镜像。
+#   脚本本身没有回退：缺少 reflector、无法定位、网络错误、国家无效或结果为空时直接以 1 退出。
 # ==============================================================================
 
 set -uo pipefail
@@ -46,9 +50,17 @@ readonly MIRRORLIST="/etc/pacman.d/mirrorlist"
 readonly BACKUP_DIR="$HOME/.cache/mirror-update"
 readonly BACKUP_PATH="$BACKUP_DIR/mirrorlist.bak"
 
-# MirrorZ (教育网联合镜像): redirects each request to a suitable mirror
+# MirrorZ (教育网联合镜像): redirects each request to a suitable mirror. That mirror
+# may not answer; pacman then continues with USTC and TUNA.
 readonly CERNET_HOST="mirrors.cernet.edu.cn"
-readonly CERNET_SERVER='Server = https://mirrors.cernet.edu.cn/archlinux/$repo/os/$arch'
+readonly CERNET_SERVERS='Server = https://mirrors.cernet.edu.cn/archlinux/$repo/os/$arch
+Server = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch
+Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch'
+
+# Last line after the ranked mirrors. The fastest one can have the new databases before
+# the new packages, and the others are older then, so all of them answer 404.
+readonly OFFICIAL_HOST="geo.mirror.pkgbuild.com"
+readonly OFFICIAL_SERVER='Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch'
 
 # HTTPS only, synced within the last 12 hours, the 10 fastest, sorted by speed
 readonly REFLECTOR_ARGS=(--protocol https --age 12 --fastest 10 --sort rate --verbose)
@@ -227,11 +239,11 @@ resolve_country() {
     ' "$TMP_DIR/countries"
 }
 
-# True when every active Server line points at MirrorZ.
+# True when the first active Server line points at MirrorZ. The others are fallbacks.
 uses_cernet() {
-    local servers
-    servers=$(grep -E '^[[:space:]]*Server[[:space:]]*=' "$MIRRORLIST" 2>/dev/null) || return 1
-    ! grep -qvF "$CERNET_HOST" <<<"$servers"
+    local server
+    server=$(grep -m1 -E '^[[:space:]]*Server[[:space:]]*=' "$MIRRORLIST" 2>/dev/null) || return 1
+    [[ "$server" == *"$CERNET_HOST"* ]]
 }
 
 cernet_reachable() {
@@ -264,7 +276,7 @@ install_mirrorlist() {
 
 use_cernet() {
     local new="$TMP_DIR/mirrorlist"
-    printf '# %s (%s)\n%s\n' "$MSG_CERNET_NAME" "$CERNET_HOST" "$CERNET_SERVER" >"$new"
+    printf '# %s (%s)\n%s\n' "$MSG_CERNET_NAME" "$CERNET_HOST" "$CERNET_SERVERS" >"$new"
     install_mirrorlist "$new"
 }
 
@@ -369,6 +381,7 @@ printf "%s%s%s reflector %s --country '%s'\n" "$H_BLUE" "$MSG_CMD_PREVIEW" "$NC"
 reflector "${REFLECTOR_ARGS[@]}" --country "$COUNTRY_ARG" --save "$NEW_LIST" \
     || error "$MSG_REFLECTOR_FAIL"
 grep -q '^Server[[:space:]]*=' "$NEW_LIST" 2>/dev/null || error "$MSG_NO_SERVERS"
+grep -q "^Server.*$OFFICIAL_HOST" "$NEW_LIST" || printf '%s\n' "$OFFICIAL_SERVER" >>"$NEW_LIST"
 
 # 7. Back up, then replace the system mirrorlist
 install_mirrorlist "$NEW_LIST"

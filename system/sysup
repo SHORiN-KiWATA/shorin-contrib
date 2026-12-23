@@ -350,11 +350,12 @@ find_mirror_script() {
 check_mirror_age() {
   _step "${MSG[STEP_MIRROR]}"
   local mirror_list="/etc/pacman.d/mirrorlist"
-  local when_str file_ts days_old script servers
+  local when_str file_ts days_old script server
 
-  # 教育网联合镜像 (mirrors.cernet.edu.cn) 由服务端选择镜像，不需要刷新
-  servers=$(grep -E '^[[:space:]]*Server[[:space:]]*=' "$mirror_list" 2>/dev/null || true)
-  if [[ -n "$servers" ]] && ! grep -qvF 'mirrors.cernet.edu.cn' <<<"$servers"; then
+  # 教育网联合镜像 (mirrors.cernet.edu.cn) 由服务端选择镜像，不需要刷新。只看第一个启用的
+  # Server，后面几行是备用
+  server=$(grep -m1 -E '^[[:space:]]*Server[[:space:]]*=' "$mirror_list" 2>/dev/null || true)
+  if [[ "$server" == *mirrors.cernet.edu.cn* ]]; then
     _log "${MSG[MIR_CERNET]}"
     return
   fi
