@@ -6,8 +6,8 @@
 #   clean          日常模式：只清理可再生的缓存和过期、已丢弃的内容
 #   clean dev      日常模式 + 各开发工具的全局缓存
 #   clean all      dev + 完全清空软件包缓存、AUR 克隆、应用/浏览器缓存、桌面索引、
-#                  旧 Btrfs 快照 (保留 Before 节点和最新的 quicksave)、Docker / Podman 镜像、
-#                  已卸载 Flatpak 应用的数据 (后两者列出清单，单独询问)
+#                  旧 Btrfs 快照 (保留 Before 节点和最新的 quicksave)、btrfs-assistant 备份子卷、
+#                  Docker / Podman 镜像、已卸载 Flatpak 应用的数据 (后两者列出清单，单独询问)
 #   --dry-run      只列出将要清理的内容，不删除
 #
 # 【日常模式清理的内容】
@@ -18,6 +18,7 @@
 #   5. systemd 日志 (保留 2 周且不超过 300 MiB)、3 天前的崩溃转储
 #   6. 回收站 (含外置磁盘)、30 天前的缩略图、7 天前的截图和录屏 (--media-days 可调)
 #   7. 旧 Btrfs 快照 (snapper 的 number / timeline / empty-pre-post)、btrfs-assistant 旧备份子卷
+#      (/ 和 /home 这样的子卷各自保留最新的备份)
 #
 # 【安全原则 / Safety】
 #   - 路径从 pacman-conf / paru.conf / yay -Pg / xdg-user-dir 读取，不写死
@@ -59,8 +60,8 @@ Modes:
   dev, --dev         Daily + developer tool caches (npm, pnpm, pip, uv, cargo, go, docker ...)
   all, --all         Aggressive: dev + full package/AUR caches, app & browser caches,
                      desktop indexes, btrfs snapshots (keeps 'Before' nodes
-                     and the latest quicksave). Container images and data of uninstalled
-                     Flatpak apps are listed and confirmed separately
+                     and the latest quicksave), btrfs backup subvolumes. Container images
+                     and data of uninstalled Flatpak apps are listed and confirmed separately
 
 Options:
   --dry-run, -n      Only list what would be removed and how much space it takes
@@ -146,7 +147,7 @@ if [[ "$UI_LANG" == "zh" ]]; then
   MSG[A_SNAP_ALL]="删除 Btrfs 快照";   MSG[D_SNAP_ALL]="%s 个，保留%s"
   MSG[KEEP_before]=" Before 节点";      MSG[KEEP_quicksave]="最新的 quicksave"; MSG[KEEP_latest]="最新的一个"
   MSG[KEEP_AND]="和"
-  MSG[N_BACKUP]="Btrfs 备份子卷";      MSG[A_BACKUP]="删除旧 Btrfs 备份子卷"; MSG[D_BACKUP]="%s 个，保留最新的一个"
+  MSG[N_BACKUP]="Btrfs 备份子卷";      MSG[A_BACKUP]="删除旧 Btrfs 备份子卷"; MSG[D_BACKUP]="%s 个，每个子卷保留最新的备份"
   MSG[N_INDEX]="%s 索引";              MSG[A_INDEX]="清空 %s 索引"
   MSG[N_CACHE]="%s 缓存";              MSG[A_CACHE]="清理 %s 缓存"
   MSG[A_CONTAINER]="清理 %s 悬空镜像和构建缓存"
@@ -212,7 +213,7 @@ else
   MSG[A_SNAP_ALL]="Delete btrfs snapshots"; MSG[D_SNAP_ALL]="%s, keep %s"
   MSG[KEEP_before]="Before nodes";       MSG[KEEP_quicksave]="the latest quicksave"; MSG[KEEP_latest]="the latest one"
   MSG[KEEP_AND]=" and "
-  MSG[N_BACKUP]="btrfs backup subvolumes"; MSG[A_BACKUP]="Delete old btrfs backup subvolumes"; MSG[D_BACKUP]="%s, keep the latest"
+  MSG[N_BACKUP]="btrfs backup subvolumes"; MSG[A_BACKUP]="Delete old btrfs backup subvolumes"; MSG[D_BACKUP]="%s, keep the latest of each subvolume"
   MSG[N_INDEX]="%s index";               MSG[A_INDEX]="Clear %s index"
   MSG[N_CACHE]="%s cache";               MSG[A_CACHE]="Clean %s cache"
   MSG[A_CONTAINER]="Clean %s dangling images and build cache"
@@ -713,13 +714,27 @@ scan_coredumps() {
 
 is_btrfs_root() { [[ "$(findmnt -f -n -o FSTYPE /)" == btrfs ]]; }
 
+# 从 btrfs-assistant 的备份名读出原子卷和备份时间，写入 BACKUP_OF 和 BACKUP_TIME (年月日时分秒毫秒)
+# 2.0 起的名字：@home_backup_2026-12-23T12:22:54.019Z；1.9 和更早的是 17 位数字，日在月的前面
+parse_backup() {
+  local d2='([0-9]{2})' d3='([0-9]{3})' d4='([0-9]{4})'
+  if [[ "$1" =~ ^(.+)_backup_$d4-$d2-${d2}T$d2:$d2:$d2\.${d3}Z(_.*)?$ ]]; then
+    printf -v BACKUP_TIME '%s' "${BASH_REMATCH[@]:2:7}"
+  elif [[ "$1" =~ ^(.+)_backup_$d4$d2$d2([0-9]{9})(_.*)?$ ]]; then
+    BACKUP_TIME="${BASH_REMATCH[2]}${BASH_REMATCH[4]}${BASH_REMATCH[3]}${BASH_REMATCH[5]}"
+  else
+    return 1
+  fi
+  BACKUP_OF=${BASH_REMATCH[1]}
+}
+
 ONLY_SNAPPER_ID=""          # 日常模式的 snapper 清理项；大小无法预知，也可能没有可删的快照
 scan_snapshots() {
   command -v btrfs >/dev/null 2>&1 && is_btrfs_root || return
   status "${MSG[N_SNAP]}"
-  local conf id desc saved has_before path count=0
+  local conf id desc saved has_before path count=0 BACKUP_OF BACKUP_TIME
   local -a confs=() list=() ids=() jobs=() kept=() backups=() old=()
-  local -A keep=()
+  local -A keep=() mounted=() newest=()
 
   if command -v snapper >/dev/null 2>&1; then
     mapfile -t confs < <(sudo snapper --csvout list-configs --columns config 2>/dev/null | tail -n +2)
@@ -757,13 +772,25 @@ scan_snapshots() {
   fi
 
   # btrfs-assistant 恢复快照时留下的备份子卷 (顶层的 *_backup_20*)，不含当前挂载的
-  local mounted; mounted=$(findmnt -rn -t btrfs -o FSROOT)
+  while IFS= read -r path; do
+    printf -v path '%b' "$path"; mounted["$path"]=1          # findmnt -r 把空格等字符写成 \x20
+  done < <(findmnt -rn -t btrfs -o FSROOT)
   mapfile -t backups < <(sudo btrfs subvolume list / 2>/dev/null |
     sed -nE 's/^ID ([0-9]+) gen [0-9]+ top level 5 path ([^/]*_backup_20[^/]*)$/\2\t\1/p' | sort)
   for path in "${backups[@]}"; do
-    grep -qxF -- "/${path%$'\t'*}" <<< "$mounted" || old+=("$path")
+    [[ -n "${mounted["/${path%$'\t'*}"]:-}" ]] || old+=("$path")
   done
-  is_all || (( ${#old[@]} == 0 )) || unset 'old[-1]'
+  # 日常模式给每个原子卷留下最新的备份。/ 和 /home 是一起回档的，不能只留其中一个
+  if ! is_all; then
+    backups=("${old[@]}"); old=()
+    for path in "${backups[@]}"; do
+      parse_backup "${path%$'\t'*}" || continue               # 名字里没有完整的时间，不是 btrfs-assistant 建的
+      [[ "$BACKUP_TIME" > "${newest["/$BACKUP_OF"]:-}" ]] && newest["/$BACKUP_OF"]=$BACKUP_TIME
+    done
+    for path in "${backups[@]}"; do
+      parse_backup "${path%$'\t'*}" && [[ "$BACKUP_TIME" != "${newest["/$BACKUP_OF"]}" ]] && old+=("$path")
+    done
+  fi
   (( ${#old[@]} > 0 )) || return
   if is_all; then msg D_COUNT "${#old[@]}"; else msg D_BACKUP "${#old[@]}"; fi
   add_row -1 "${MSG[N_BACKUP]}" "${MSG[A_BACKUP]}" "$REPLY" clean_backups "${old[@]##*$'\t'}"
