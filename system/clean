@@ -56,7 +56,8 @@ usage() {
 Usage: $(basename "$0") [mode] [options]
 
 Modes:
-  (none)             Daily cleanup: regenerable caches, trash, old logs
+  (none)             Daily cleanup: regenerable caches, trash, old logs, old btrfs snapshots
+                     and backup subvolumes (keeps the latest backup of each subvolume)
   dev, --dev         Daily + developer tool caches (npm, pnpm, pip, uv, cargo, go, docker ...)
   all, --all         Aggressive: dev + full package/AUR caches, app & browser caches,
                      desktop indexes, btrfs snapshots (keeps 'Before' nodes
@@ -732,9 +733,9 @@ ONLY_SNAPPER_ID=""          # 日常模式的 snapper 清理项；大小无法�
 scan_snapshots() {
   command -v btrfs >/dev/null 2>&1 && is_btrfs_root || return
   status "${MSG[N_SNAP]}"
-  local conf id desc saved has_before path count=0 BACKUP_OF BACKUP_TIME
+  local conf id desc saved has_before path fsroots count=0 BACKUP_OF BACKUP_TIME
   local -a confs=() list=() ids=() jobs=() kept=() backups=() old=()
-  local -A keep=() mounted=() newest=()
+  local -A keep=() mounted=() newest=() last=()
 
   if command -v snapper >/dev/null 2>&1; then
     mapfile -t confs < <(sudo snapper --csvout list-configs --columns config 2>/dev/null | tail -n +2)
@@ -772,23 +773,33 @@ scan_snapshots() {
   fi
 
   # btrfs-assistant 恢复快照时留下的备份子卷 (顶层的 *_backup_20*)，不含当前挂载的
+  fsroots=$(findmnt -rn -t btrfs -o FSROOT) && [[ -n "$fsroots" ]] || return
   while IFS= read -r path; do
     printf -v path '%b' "$path"; mounted["$path"]=1          # findmnt -r 把空格等字符写成 \x20
-  done < <(findmnt -rn -t btrfs -o FSROOT)
+  done <<< "$fsroots"
+  # 当前系统一定在名单里。不在就说明没有读全，不能判断哪些备份正在使用
+  path=$(findmnt -frn -o FSROOT /); printf -v path '%b' "$path"
+  [[ -n "$path" && -n "${mounted["$path"]:-}" ]] || return
   mapfile -t backups < <(sudo btrfs subvolume list / 2>/dev/null |
     sed -nE 's/^ID ([0-9]+) gen [0-9]+ top level 5 path ([^/]*_backup_20[^/]*)$/\2\t\1/p' | sort)
   for path in "${backups[@]}"; do
-    [[ -n "${mounted["/${path%$'\t'*}"]:-}" ]] || old+=("$path")
+    [[ -z "${mounted["/${path%$'\t'*}"]:-}" ]] || continue
+    # 名字里可以有换行，那样读到的编号和名字可能不是同一个子卷的，所以用编号再查一次名字
+    [[ "$(sudo btrfs inspect-internal subvolid-resolve "${path##*$'\t'}" / 2>/dev/null; printf x)" == "${path%$'\t'*}"$'\n'x ]] && old+=("$path")
   done
-  # 日常模式给每个原子卷留下最新的备份。/ 和 /home 是一起回档的，不能只留其中一个
+  # 日常模式给每个原子卷留下最新的备份。/ 和 /home 是一起回档的，不能只留其中一个。
+  # 系统时间错过的话，名字里的时间不可靠，所以编号最大的 (最后留下的) 也保留，通常是同一个
   if ! is_all; then
     backups=("${old[@]}"); old=()
     for path in "${backups[@]}"; do
       parse_backup "${path%$'\t'*}" || continue               # 名字里没有完整的时间，不是 btrfs-assistant 建的
       [[ "$BACKUP_TIME" > "${newest["/$BACKUP_OF"]:-}" ]] && newest["/$BACKUP_OF"]=$BACKUP_TIME
+      id=${path##*$'\t'}
+      [[ "$id" -gt "${last["/$BACKUP_OF"]:-0}" ]] && last["/$BACKUP_OF"]=$id
     done
     for path in "${backups[@]}"; do
-      parse_backup "${path%$'\t'*}" && [[ "$BACKUP_TIME" != "${newest["/$BACKUP_OF"]}" ]] && old+=("$path")
+      parse_backup "${path%$'\t'*}" || continue
+      [[ "$BACKUP_TIME" == "${newest["/$BACKUP_OF"]}" || "${path##*$'\t'}" == "${last["/$BACKUP_OF"]}" ]] || old+=("$path")
     done
   fi
   (( ${#old[@]} > 0 )) || return
