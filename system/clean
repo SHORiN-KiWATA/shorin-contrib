@@ -460,14 +460,18 @@ scan_packages() {
   list_names "${full[@]}"
 }
 
-# 直接在终端里运行，由 pacman 自己列出清单并询问
+# 直接在终端里运行，由 pacman 自己列出清单并询问。
+# pacman 的清单走标准输出、问句走标准错误，分开转发会让问句抢在清单前面，
+# 所以用 script 开一个伪终端，两者按原来的顺序显示，同时留一份记录用来查报错
 remove_packages() {
-  local rc
+  local rc cmd
   local -a options=()
   [[ "$ASSUME_YES" == true ]] && ! is_all && options=(--noconfirm)
-  { sudo pacman -Rns "${options[@]}" "$@"; } 2> >(tee "$TMP/err" >&2)
+  printf -v cmd '%q ' pacman -Rns "${options[@]}" "$@"
+  sudo script -qec "$cmd" "$TMP/log"
   rc=$?
-  wait $!
+  # 去掉颜色、控制字符和终端回显的 ^@ 之类，报错才会出现在行首
+  tr '\r' '\n' < "$TMP/log" | tr -d '\000-\010' | sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/^(\^[@-_])+//' > "$TMP/err"
   (( rc == 0 )) && return 0
   grep -qiE '^(error|错误)' "$TMP/err" && return 1
   return 2          # 没有报错的非零返回：在 pacman 里回答了 n
